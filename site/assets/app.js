@@ -39,6 +39,7 @@
     matchId: null,
     userPickedMatch: false,
     apiIndex: 0,
+    feedSupported: true,
     liveBroken: false,
     snapshotMode: false,
     detail: null,
@@ -509,6 +510,46 @@
     });
   }
 
+  /**
+   * Один запрос на всё: список матчей, трансляция и комментарии.
+   * Серверы, где такого маршрута нет, отвечают 404 — тогда клиент
+   * возвращается к трём отдельным запросам.
+   */
+  function loadFeed(force) {
+    if (!state.feedSupported) return Promise.resolve(false);
+    return tryLive(function (base) {
+      return getJson(apiUrl(base, 'feed', state.matchId, force)).then(function (payload) {
+        if (payload.matches) {
+          state.matches = payload.matches;
+          state.today = payload.today || state.today;
+          state.generatedAt = payload.updatedAt || state.generatedAt;
+          state.updatedAt = payload.updatedAt || state.updatedAt;
+        }
+        if (payload.match) {
+          state.detail = payload.match;
+          syncMatchFromDetail(state.matchId, payload.match);
+        }
+        if (payload.comments) {
+          state.comments = {
+            roots: payload.comments.roots || [],
+            total: payload.comments.total || 0,
+            sourceUrl: payload.comments.sourceUrl || null,
+          };
+        }
+        state.snapshotMode = false;
+      });
+    }).then(
+      function (ok) {
+        if (!ok) state.feedSupported = false;
+        return ok;
+      },
+      function (error) {
+        if (error && error.status === 404) state.feedSupported = false;
+        return false;
+      },
+    );
+  }
+
   /** Загружает комментарии выбранного матча. */
   function loadComments(matchId, force) {
     return tryLive(function (base) {
@@ -547,26 +588,41 @@
   }
 
   function refreshBroadcast(force) {
-    return loadMatches(force)
-      .then(function () {
-        renderMatchOptions();
-        return loadDetail(state.matchId, force);
-      })
-      .then(function () {
-        // Подписи перерисовываем после детализации: счёт и статус подтягиваются из неё.
+    return loadFeed(force).then(function (usedFeed) {
+      if (usedFeed) {
         renderMatchOptions();
         renderBroadcast();
-      });
+        renderComments();
+        return;
+      }
+      return loadMatches(force)
+        .then(function () {
+          renderMatchOptions();
+          return loadDetail(state.matchId, force);
+        })
+        .then(function () {
+          // Подписи перерисовываем после детализации: счёт и статус подтягиваются из неё.
+          renderMatchOptions();
+          renderBroadcast();
+        });
+    });
   }
 
   function refreshComments(force) {
-    return loadMatches(force)
-      .then(function () {
-        return loadComments(state.matchId, force);
-      })
-      .then(function () {
+    return loadFeed(force).then(function (usedFeed) {
+      if (usedFeed) {
+        renderMatchOptions();
         renderComments();
-      });
+        return;
+      }
+      return loadMatches(force)
+        .then(function () {
+          return loadComments(state.matchId, force);
+        })
+        .then(function () {
+          renderComments();
+        });
+    });
   }
 
   /* -------------------------------------------------------- auto refresh --- */
@@ -678,14 +734,22 @@
       // renderMatchOptions определяет выбранный матч — без него детализация брала бы null.
       renderMatchOptions();
       el.globalMeta.textContent = metaText();
-      return Promise.all([loadDetail(state.matchId, false), loadComments(state.matchId, false)]).then(
-        function () {
-          // Счёт и статус подтягиваются со страницы матча — рисуем подписи после неё.
+      return loadFeed(false).then(function (usedFeed) {
+        if (usedFeed) {
           renderMatchOptions();
           renderBroadcast();
           renderComments();
-        },
-      );
+          return;
+        }
+        return Promise.all([loadDetail(state.matchId, false), loadComments(state.matchId, false)]).then(
+          function () {
+            // Счёт и статус подтягиваются со страницы матча — рисуем подписи после неё.
+            renderMatchOptions();
+            renderBroadcast();
+            renderComments();
+          },
+        );
+      });
     })
     .then(function () {
       scheduleAuto('broadcast', function () {
