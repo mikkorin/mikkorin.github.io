@@ -17,9 +17,17 @@
   var DEFAULT_INTERVAL_MS = 60000;
   var SOON_WINDOW_MS = 60 * 60 * 1000;
   var MOSCOW = 'Europe/Moscow';
-  // window.API_BASE не задан → статический снимок; задан (в том числе пустой) → живой API.
-  var LIVE = typeof window !== 'undefined' && typeof window.API_BASE === 'string';
-  var API_BASE = LIVE ? window.API_BASE : '';
+  // Живые адреса API: window.API_BASES (массив) или window.API_BASE (строка).
+  // Пустой массив → статический снимок. Адреса проверяются по очереди:
+  // первым идёт адрес, доступный из России, дальше — запасные.
+  var API_BASES = (function () {
+    if (typeof window === 'undefined') return [];
+    if (Array.isArray(window.API_BASES)) return window.API_BASES.slice();
+    if (typeof window.API_BASE === 'string') return [window.API_BASE];
+    return [];
+  })();
+  // 'path' → /api/matches, 'query' → ?route=matches (так работают Yandex Cloud Functions).
+  var API_STYLE = (typeof window !== 'undefined' && window.API_STYLE) || 'path';
   var SNAPSHOT_URL = 'data/snapshot.json';
 
   var state = {
@@ -28,6 +36,7 @@
     details: {},
     matchId: null,
     userPickedMatch: false,
+    apiIndex: 0,
     liveBroken: false,
     snapshotMode: false,
     detail: null,
@@ -372,9 +381,50 @@
 
   /* -------------------------------------------------------------- loading --- */
 
-  /** Живой API доступен: задан адрес и он ещё не отвалился. */
+  /** Живой API доступен: есть адрес и он ещё не отвалился. */
   function liveAvailable() {
-    return LIVE && !state.liveBroken;
+    return API_BASES.length > 0 && state.apiIndex < API_BASES.length && !state.liveBroken;
+  }
+
+  /** Приводит запись адреса к виду { base, style }. */
+  function baseSpec(entry) {
+    if (typeof entry === 'string') return { base: entry, style: API_STYLE };
+    return { base: entry.base || '', style: entry.style || API_STYLE };
+  }
+
+  /** Собирает адрес запроса по выбранному стилю маршрутов. */
+  function apiUrl(spec, route, id, force) {
+    var base = spec.base;
+    var url;
+    if (spec.style === 'query') {
+      url = base + '?route=' + route;
+      if (id) url += '&id=' + encodeURIComponent(id);
+      if (force) url += '&refresh=1';
+    } else {
+      url = base + '/api/' + route;
+      if (id) url += '/' + encodeURIComponent(id);
+      if (force) url += '?refresh=1';
+    }
+    return url;
+  }
+
+  /**
+   * Обходит живые адреса по очереди. Возвращает true, если данные получены,
+   * false — если ни один адрес не ответил.
+   */
+  function tryLive(call) {
+    if (!liveAvailable()) return Promise.resolve(false);
+    return call(baseSpec(API_BASES[state.apiIndex])).then(
+      function () {
+        return true;
+      },
+      function () {
+        // Этот адрес не отвечает — пробуем следующий.
+        state.apiIndex += 1;
+        if (state.apiIndex >= API_BASES.length) return false;
+        return tryLive(call);
+      },
+    );
   }
 
   /** Загружает список матчей из локального снимка. */
@@ -394,21 +444,19 @@
    * Загружает список матчей: с живого бэкенда, а при недоступности — из снимка.
    */
   function loadMatches(force) {
-    if (liveAvailable()) {
-      return getJson(API_BASE + '/api/matches' + (force ? '?refresh=1' : ''))
-        .then(function (payload) {
-          state.matches = payload.matches || [];
-          state.today = payload.today || '';
-          state.updatedAt = payload.updatedAt || null;
-          state.snapshotMode = false;
-        })
-        .catch(function (error) {
-          // Живой API недоступен (например, заблокирован домен) — откатываемся на снимок.
-          if (!error || error.status !== 404) state.liveBroken = true;
-          return loadSnapshotMatches(force);
-        });
-    }
-    return loadSnapshotMatches(force);
+    return tryLive(function (base) {
+      return getJson(apiUrl(base, 'matches', null, force)).then(function (payload) {
+        state.matches = payload.matches || [];
+        state.today = payload.today || '';
+        state.updatedAt = payload.updatedAt || null;
+        state.snapshotMode = false;
+      });
+    }).then(function (ok) {
+      if (ok) return;
+      // Живой API недоступен (например, домен заблокирован) — откатываемся на снимок.
+      state.liveBroken = true;
+      return loadSnapshotMatches(force);
+    });
   }
 
   /**
@@ -431,52 +479,37 @@
 
   /** Загружает трансляцию выбранного матча. */
   function loadDetail(matchId, force) {
-    if (liveAvailable()) {
-      return getJson(API_BASE + '/api/match/' + matchId + (force ? '?refresh=1' : ''))
-        .then(function (payload) {
-          state.detail = payload.match || null;
-          state.updatedAt = payload.updatedAt || state.updatedAt;
-          syncMatchFromDetail(matchId, state.detail);
-        })
-        .catch(function (error) {
-          if (!error || error.status !== 404) state.liveBroken = true;
-          state.detail = state.details[matchId] || null;
-        });
-    }
-    state.detail = state.details[matchId] || null;
-    syncMatchFromDetail(matchId, state.detail);
-    return Promise.resolve();
+    return tryLive(function (base) {
+      return getJson(apiUrl(base, 'match', matchId, force)).then(function (payload) {
+        state.detail = payload.match || null;
+        state.updatedAt = payload.updatedAt || state.updatedAt;
+        syncMatchFromDetail(matchId, state.detail);
+      });
+    }).then(function (ok) {
+      if (ok) return;
+      state.detail = state.details[matchId] || null;
+      syncMatchFromDetail(matchId, state.detail);
+    });
   }
 
   /** Загружает комментарии выбранного матча. */
   function loadComments(matchId, force) {
-    if (liveAvailable()) {
-      return getJson(API_BASE + '/api/comments/' + matchId + (force ? '?refresh=1' : ''))
-        .then(function (payload) {
-          state.comments = {
-            roots: payload.roots || [],
-            total: payload.total || 0,
-            sourceUrl: payload.sourceUrl || null,
-          };
-          state.updatedAt = payload.updatedAt || state.updatedAt;
-        })
-        .catch(function (error) {
-          if (!error || error.status !== 404) state.liveBroken = true;
-          var failed = state.details[matchId] || null;
-          state.comments = failed
-            ? {
-                roots: failed.comments || [],
-                total: failed.commentsTotal || 0,
-                sourceUrl: failed.url || null,
-              }
-            : null;
-        });
-    }
-    var detail = state.details[matchId] || null;
-    state.comments = detail
-      ? { roots: detail.comments || [], total: detail.commentsTotal || 0, sourceUrl: detail.url || null }
-      : null;
-    return Promise.resolve();
+    return tryLive(function (base) {
+      return getJson(apiUrl(base, 'comments', matchId, force)).then(function (payload) {
+        state.comments = {
+          roots: payload.roots || [],
+          total: payload.total || 0,
+          sourceUrl: payload.sourceUrl || null,
+        };
+        state.updatedAt = payload.updatedAt || state.updatedAt;
+      });
+    }).then(function (ok) {
+      if (ok) return;
+      var detail = state.details[matchId] || null;
+      state.comments = detail
+        ? { roots: detail.comments || [], total: detail.commentsTotal || 0, sourceUrl: detail.url || null }
+        : null;
+    });
   }
 
   /** Полное обновление: список, трансляция и комментарии. */

@@ -90,9 +90,15 @@
       </footer>
     </div>
 
-    <script>
-      // Живой API: Worker на Cloudflare. Если он недоступен, клиент откатится на снимок.
-      window.API_BASE = 'https://championat-live.mikkorin.workers.dev';
+    <script data-api-config>
+      // Живые адреса API, проверяются по очереди.
+      // 1) Yandex Cloud Functions — доступен из России без троттлинга.
+      // 2) Cloudflare Workers — запасной вариант (в России Cloudflare режет трафик).
+      // Если недоступны оба, клиент показывает локальный снимок.
+      window.API_BASES = [
+        { base: 'https://functions.yandexcloud.net/REPLACE_WITH_FUNCTION_ID', style: 'query' },
+        { base: 'https://championat-live.mikkorin.workers.dev', style: 'path' },
+      ];
     </script>
     <script src="assets/app.js" defer></script>
   </body>
