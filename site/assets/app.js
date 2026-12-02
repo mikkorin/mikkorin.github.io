@@ -595,7 +595,8 @@
       });
     }).then(
       function (ok) {
-        if (!ok) state.feedSupported = false;
+        // Адрес не ответил — но если это пауза сервера, маршрут feed в порядке.
+        if (!ok && state.cooldownUntil <= Date.now()) state.feedSupported = false;
         return ok;
       },
       function (error) {
@@ -736,6 +737,8 @@
     }
     renderBroadcast();
     renderComments();
+    // Данные нового матча подгружаем сразу, не дожидаясь автообновления.
+    refreshBroadcast(false).catch(function () {});
   });
 
   el.broadcastRefresh.addEventListener('click', function () {
@@ -826,6 +829,13 @@
       scheduleAuto('comments', function () {
         refreshComments(false);
       });
+      // Страницу открыли в паузе сервера (например, F5 несколько раз подряд):
+      // ждём конца паузы и догружаем данные, чтобы не показывать пустоту.
+      if (!state.matches.length && state.cooldownUntil > Date.now()) {
+        setTimeout(function () {
+          refreshAll(true).catch(function () {});
+        }, state.cooldownUntil - Date.now() + 500);
+      }
     })
     .catch(function (error) {
       clear(el.broadcastBody);
