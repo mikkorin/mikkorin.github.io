@@ -53,6 +53,8 @@
     cooldownUntil: 0,
     // Последний ответ feed: два таймера страницы не должны делать два запроса.
     feedCache: null,
+    // Запрос feed, который сейчас в полёте: к нему можно присоединиться.
+    feedPending: null,
     intervals: {
       broadcast: DEFAULT_INTERVAL_MS,
       comments: DEFAULT_INTERVAL_MS,
@@ -588,7 +590,18 @@
       applyFeed(cached.payload);
       return Promise.resolve(true);
     }
-    return tryLive(function (base) {
+    // Первый запрос ещё в полёте — второй ждёт тот же самый ответ.
+    if (!force && state.feedPending && state.feedPending.id === state.matchId) {
+      return state.feedPending.promise.then(
+        function () {
+          return true;
+        },
+        function () {
+          return false;
+        },
+      );
+    }
+    var promise = tryLive(function (base) {
       return getJson(apiUrl(base, 'feed', state.matchId, force)).then(function (payload) {
         applyFeed(payload);
         state.feedCache = { at: Date.now(), id: state.matchId, payload: payload };
@@ -604,6 +617,13 @@
         return false;
       },
     );
+    var pending = { id: state.matchId, promise: promise };
+    state.feedPending = pending;
+    var clearPending = function () {
+      if (state.feedPending === pending) state.feedPending = null;
+    };
+    promise.then(clearPending, clearPending);
+    return promise;
   }
 
   /** Загружает комментарии выбранного матча. */
