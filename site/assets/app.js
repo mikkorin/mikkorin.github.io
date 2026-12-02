@@ -14,9 +14,12 @@
 (function () {
   'use strict';
 
-  var DEFAULT_INTERVAL_MS = 60000;
+  var DEFAULT_INTERVAL_MS = 30000;
   var SOON_WINDOW_MS = 60 * 60 * 1000;
   var MOSCOW = 'Europe/Moscow';
+  // Несколько запросов подряд с одного адреса сервер пропускает, дальше — пауза.
+  // Клиент уважает паузу и не дёргает API, пока тот не истёк.
+  var FEED_REUSE_MS = 3000;
   // Живые адреса API: window.API_BASES (массив) или window.API_BASE (строка).
   // Пустой массив → статический снимок. Адреса проверяются по очереди:
   // первым идёт адрес, доступный из России, дальше — запасные.
@@ -46,6 +49,10 @@
     comments: null,
     generatedAt: null,
     updatedAt: null,
+    // До какого момента сервер просит не дёргать API.
+    cooldownUntil: 0,
+    // Последний ответ feed: два таймера страницы не должны делать два запроса.
+    feedCache: null,
     intervals: {
       broadcast: DEFAULT_INTERVAL_MS,
       comments: DEFAULT_INTERVAL_MS,
@@ -99,10 +106,14 @@
     }
   }
 
-  /** Подпись со временем обновления; помечает режим снимка. */
+  /** Подпись со временем обновления; помечает режим снимка и паузу сервера. */
   function metaText() {
     var stamp = clockTime(new Date(state.generatedAt || state.updatedAt || Date.now()));
-    return 'Данные обновлены в ' + stamp + (state.snapshotMode ? ' · снимок' : '');
+    var suffix = state.snapshotMode ? ' · снимок' : '';
+    if (state.cooldownUntil > Date.now()) {
+      suffix += ' · пауза ' + clockTime(new Date(state.cooldownUntil));
+    }
+    return 'Данные обновлены в ' + stamp + suffix;
   }
 
   function relative(iso) {
@@ -152,6 +163,8 @@
           if (!response.ok) {
             var error = new Error(payload && payload.message ? payload.message : 'Ошибка запроса');
             error.status = response.status;
+            var retryAfter = response.headers.get('retry-after');
+            if (retryAfter) error.retryAfter = Number(retryAfter) || 0;
             throw error;
           }
           return payload;
@@ -432,17 +445,43 @@
    */
   function tryLive(call) {
     if (!liveAvailable()) return Promise.resolve(false);
+    // Сервер попросил подождать: адрес рабочий, но запросы сейчас лишние.
+    if (state.cooldownUntil > Date.now()) return Promise.resolve(false);
     return call(baseSpec(API_BASES[state.apiIndex])).then(
       function () {
         return true;
       },
-      function () {
+      function (error) {
+        if (isRateLimited(error)) {
+          // Это не поломка адреса — сервер просит подождать.
+          state.cooldownUntil = Date.now() + (error.retryAfter || 5) * 1000;
+          throw error;
+        }
         // Этот адрес не отвечает — пробуем следующий.
         state.apiIndex += 1;
         if (state.apiIndex >= API_BASES.length) return false;
         return tryLive(call);
       },
     );
+  }
+
+  /** Пауза сервера: это не поломка адреса. */
+  function isRateLimited(error) {
+    return !!(error && error.status === 429);
+  }
+
+  /** Текст ошибки для пользователя. */
+  function errorText(error) {
+    if (isRateLimited(error)) {
+      var wait = Math.max(1, Math.ceil((state.cooldownUntil - Date.now()) / 1000));
+      return 'Сервер просит подождать ' + wait + ' с — запрос пропущен';
+    }
+    return error && error.message ? error.message : 'Неизвестная ошибка';
+  }
+
+  /** Пауза сервера: старые данные оставляем, ничего не подменяем. */
+  function keepOnRateLimit(error) {
+    if (!isRateLimited(error)) throw error;
   }
 
   /** Загружает список матчей из локального снимка. */
@@ -471,10 +510,12 @@
       });
     }).then(function (ok) {
       if (ok) return;
+      // Пауза сервера: снимок не подменяем, дождёмся следующего обновления.
+      if (state.cooldownUntil > Date.now()) return;
       // Живой API недоступен (например, домен заблокирован) — откатываемся на снимок.
       state.liveBroken = true;
       return loadSnapshotMatches(force);
-    });
+    }, keepOnRateLimit);
   }
 
   /**
@@ -505,9 +546,32 @@
       });
     }).then(function (ok) {
       if (ok) return;
+      if (state.cooldownUntil > Date.now()) return; // пауза: оставляем прежние данные
       state.detail = state.details[matchId] || null;
       syncMatchFromDetail(matchId, state.detail);
-    });
+    }, keepOnRateLimit);
+  }
+
+  /** Раскладывает ответ feed по состоянию страницы. */
+  function applyFeed(payload) {
+    if (payload.matches) {
+      state.matches = payload.matches;
+      state.today = payload.today || state.today;
+      state.generatedAt = payload.updatedAt || state.generatedAt;
+      state.updatedAt = payload.updatedAt || state.updatedAt;
+    }
+    if (payload.match) {
+      state.detail = payload.match;
+      syncMatchFromDetail(state.matchId, payload.match);
+    }
+    if (payload.comments) {
+      state.comments = {
+        roots: payload.comments.roots || [],
+        total: payload.comments.total || 0,
+        sourceUrl: payload.comments.sourceUrl || null,
+      };
+    }
+    state.snapshotMode = false;
   }
 
   /**
@@ -517,26 +581,17 @@
    */
   function loadFeed(force) {
     if (!state.feedSupported) return Promise.resolve(false);
+    // Таймеры трансляции и комментариев срабатывают почти одновременно:
+    // второму отдаём свежий ответ первого, чтобы не жечь вызовы функции.
+    var cached = state.feedCache;
+    if (!force && cached && cached.id === state.matchId && Date.now() - cached.at < FEED_REUSE_MS) {
+      applyFeed(cached.payload);
+      return Promise.resolve(true);
+    }
     return tryLive(function (base) {
       return getJson(apiUrl(base, 'feed', state.matchId, force)).then(function (payload) {
-        if (payload.matches) {
-          state.matches = payload.matches;
-          state.today = payload.today || state.today;
-          state.generatedAt = payload.updatedAt || state.generatedAt;
-          state.updatedAt = payload.updatedAt || state.updatedAt;
-        }
-        if (payload.match) {
-          state.detail = payload.match;
-          syncMatchFromDetail(state.matchId, payload.match);
-        }
-        if (payload.comments) {
-          state.comments = {
-            roots: payload.comments.roots || [],
-            total: payload.comments.total || 0,
-            sourceUrl: payload.comments.sourceUrl || null,
-          };
-        }
-        state.snapshotMode = false;
+        applyFeed(payload);
+        state.feedCache = { at: Date.now(), id: state.matchId, payload: payload };
       });
     }).then(
       function (ok) {
@@ -563,27 +618,38 @@
       });
     }).then(function (ok) {
       if (ok) return;
+      if (state.cooldownUntil > Date.now()) return; // пауза: оставляем прежние данные
       var detail = state.details[matchId] || null;
       state.comments = detail
         ? { roots: detail.comments || [], total: detail.commentsTotal || 0, sourceUrl: detail.url || null }
         : null;
-    });
+    }, keepOnRateLimit);
   }
 
   /** Полное обновление: список, трансляция и комментарии. */
   function refreshAll(force) {
-    return loadMatches(force).then(function () {
-      renderMatchOptions();
-      el.globalMeta.textContent = metaText();
-      return Promise.all([loadDetail(state.matchId, force), loadComments(state.matchId, force)]).then(
-        function () {
-          // Подписи списка рисуем после детализации: в live-таблице championat.com
-          // счёт и статус отстают, актуальные значения лежат на странице матча.
+    // Сначала пробуем один общий запрос — он дешевле трёх отдельных.
+    return loadFeed(force).then(function (usedFeed) {
+      if (usedFeed) {
+        renderMatchOptions();
+        renderBroadcast();
+        renderComments();
+        el.globalMeta.textContent = metaText();
+        return;
+      }
+      return loadMatches(force)
+        .then(function () {
           renderMatchOptions();
-          renderBroadcast();
-          renderComments();
-        },
-      );
+          el.globalMeta.textContent = metaText();
+          return Promise.all([loadDetail(state.matchId, force), loadComments(state.matchId, force)]).then(
+            function () {
+              // Счёт и статус подтягиваются из страницы матча — рисуем подписи после неё.
+              renderMatchOptions();
+              renderBroadcast();
+              renderComments();
+            },
+          );
+        });
     });
   }
 
@@ -635,6 +701,8 @@
     if (!state.intervals[key]) return; // автообновление выключено
     state.timers[key] = setInterval(function () {
       if (document.hidden) return;
+      // Пока сервер просит подождать, не дёргаем API.
+      if (state.cooldownUntil > Date.now()) return;
       loader();
     }, state.intervals[key]);
   }
@@ -674,7 +742,7 @@
     setBusy(el.broadcastRefresh, true);
     refreshBroadcast(true)
       .catch(function (error) {
-        showState(el.broadcastBody, 'Не удалось обновить трансляцию: ' + error.message, true);
+        showState(el.broadcastBody, 'Не удалось обновить трансляцию: ' + errorText(error), true);
       })
       .then(function () {
         setBusy(el.broadcastRefresh, false);
@@ -685,7 +753,7 @@
     setBusy(el.commentsRefresh, true);
     refreshComments(true)
       .catch(function (error) {
-        showState(el.commentsBody, 'Не удалось обновить комментарии: ' + error.message, true);
+        showState(el.commentsBody, 'Не удалось обновить комментарии: ' + errorText(error), true);
       })
       .then(function () {
         setBusy(el.commentsRefresh, false);
@@ -708,7 +776,7 @@
     setBusy(el.refreshAll, true);
     refreshAll(true)
       .catch(function (error) {
-        showState(el.broadcastBody, 'Не удалось обновить данные: ' + error.message, true);
+        showState(el.broadcastBody, 'Не удалось обновить данные: ' + errorText(error), true);
       })
       .then(function () {
         setBusy(el.refreshAll, false);
@@ -762,6 +830,6 @@
     .catch(function (error) {
       clear(el.broadcastBody);
       clear(el.commentsBody);
-      showState(el.broadcastBody, 'Не удалось загрузить матчи КХЛ: ' + error.message, true);
+      showState(el.broadcastBody, 'Не удалось загрузить матчи КХЛ: ' + errorText(error), true);
     });
 })();
