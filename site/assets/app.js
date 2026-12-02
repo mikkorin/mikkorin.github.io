@@ -29,6 +29,8 @@
   // 'path' → /api/matches, 'query' → ?route=matches (так работают Yandex Cloud Functions).
   var API_STYLE = (typeof window !== 'undefined' && window.API_STYLE) || 'path';
   var SNAPSHOT_URL = 'data/snapshot.json';
+  // Предельное ожидание ответа живого API, мс.
+  var API_TIMEOUT_MS = 6000;
 
   var state = {
     matches: [],
@@ -132,16 +134,31 @@
   }
 
   function getJson(url) {
-    return fetch(url, { headers: { accept: 'application/json' } }).then(function (response) {
-      return response.json().then(function (payload) {
-        if (!response.ok) {
-          var error = new Error(payload && payload.message ? payload.message : 'Ошибка запроса');
-          error.status = response.status;
-          throw error;
-        }
-        return payload;
+    // Таймаут обязателен: из России домен workers.dev не отвечает, а запрос
+    // может висеть вместо того, чтобы отвалиться, — и тогда страница не грузится.
+    var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    var timer = controller
+      ? setTimeout(function () {
+          controller.abort();
+        }, API_TIMEOUT_MS)
+      : null;
+    var options = { headers: { accept: 'application/json' } };
+    if (controller) options.signal = controller.signal;
+
+    return fetch(url, options)
+      .then(function (response) {
+        return response.json().then(function (payload) {
+          if (!response.ok) {
+            var error = new Error(payload && payload.message ? payload.message : 'Ошибка запроса');
+            error.status = response.status;
+            throw error;
+          }
+          return payload;
+        });
+      })
+      .finally(function () {
+        if (timer) clearTimeout(timer);
       });
-    });
   }
 
   /* -------------------------------------------------------------- hockey --- */
