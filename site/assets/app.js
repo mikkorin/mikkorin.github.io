@@ -343,6 +343,8 @@
     if (status) parts.push('Статус: ' + status);
     if (detail && detail.score) parts.push('Счёт: ' + detail.score);
     parts.push('Обновлено в ' + clockTime(new Date(state.updatedAt || state.generatedAt || Date.now())));
+    // Championat.com ведёт трансляцию не для всех матчей — тогда ход матча берётся с liveresult.ru.
+    if (detail && detail.broadcastSource) parts.push('источник: ' + detail.broadcastSource);
     el.broadcastFoot.textContent = parts.join(' · ');
 
     el.matchLink.href = (detail && detail.url) || match.url || '#';

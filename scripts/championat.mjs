@@ -285,6 +285,178 @@ export async function fetchMatches() {
   return matches;
 }
 
+/* ---------------------------------------------------------- liveresult --- */
+
+const LIVERESULT_BASE = 'https://www.liveresult.ru';
+const LIVERESULT_DAY_TTL_MS = 15000;
+
+/**
+ * Города, которые liveresult дописывает к названиям команд. Championat.com
+ * часть городов сокращает («Динамо Мн»), часть не пишет вовсе («Спартак»).
+ */
+const CITY_WORDS = new Set([
+  'москва', 'минск', 'петербург', 'санкт', 'ярославль', 'омск', 'уфа', 'казань',
+  'челябинск', 'магнитогорск', 'новосибирск', 'хабаровск', 'владивосток',
+  'тольятти', 'сочи', 'череповец', 'екатеринбург', 'астана', 'подольск',
+  'новгород', 'нижний', 'нн', 'мг', 'мн', 'м',
+]);
+
+const CITY_ALIASES = { м: 'москва', мн: 'минск', мг: 'магнитогорск', нн: 'новгород' };
+
+/** Названия, которые источники пишут по-разному. */
+const TEAM_ALIASES = { 'хк сочи': 'сочи' };
+
+/** Заголовки событий: часть приходит из выдачи, часть задаём сами. */
+const LIVERESULT_TYPE_TITLES = {
+  goal: 'Гол',
+  '2mrem': 'Удаление на 2 минуты',
+  '5mrem': 'Удаление на 5 минут',
+  '10mrem': 'Удаление на 10 минут',
+  pen: 'Буллит',
+  mpen: 'Не забитый буллит',
+};
+
+/** Разбирает название команды на «основу» и город. */
+function teamKey(name) {
+  const normalized = String(name || '')
+    .toLowerCase()
+    .replace(/ё/g, 'е')
+    .replace(/[^a-zа-я0-9]+/g, ' ')
+    .trim();
+  const words = (TEAM_ALIASES[normalized] || normalized).split(' ').filter(Boolean);
+  const base = [];
+  const cities = [];
+  for (const word of words) {
+    if (CITY_WORDS.has(word)) cities.push(CITY_ALIASES[word] || word);
+    else base.push(word);
+  }
+  return {
+    first: base[0] || cities[0] || '',
+    // Однобуквенные куски — это сокращённые города («Локомотив Я»).
+    rest: base.slice(1).filter((word) => word.length > 1).join(' '),
+    city: cities.join(' '),
+  };
+}
+
+/** Одна и та же команда у двух источников? */
+export function sameTeam(a, b) {
+  const left = teamKey(a);
+  const right = teamKey(b);
+  if (!left.first || left.first !== right.first) return false;
+  if (left.rest !== right.rest) return false;
+  // Город пишут не все источники: «Спартак» и «Спартак Москва» — одно и то же.
+  return !left.city || !right.city || left.city === right.city;
+}
+
+/** Снимает экранирование HTML-атрибута и разбирает JSON с матчами. */
+function parseDataLive(html) {
+  const found = /data-live="([^"]*)"/.exec(html);
+  if (!found) return null;
+  const raw = found[1]
+    .replace(/&quot;/g, '"')
+    .replace(/&#0?39;/g, "'")
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&');
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+/** Кэш страницы матчей за день: на дату страница запрашивается один раз. */
+const liveresultDays = new Map();
+
+async function fetchLiveresultDay(dateIso) {
+  const hit = liveresultDays.get(dateIso);
+  if (hit && Date.now() - hit.at < LIVERESULT_DAY_TTL_MS) return hit.data;
+  const html = await fetchText(`${LIVERESULT_BASE}/hockey/matches?date=${dateIso}`);
+  const data = parseDataLive(html);
+  liveresultDays.set(dateIso, { at: Date.now(), data });
+  if (liveresultDays.size > 8) {
+    const oldest = liveresultDays.keys().next().value;
+    if (oldest !== undefined) liveresultDays.delete(oldest);
+  }
+  return data;
+}
+
+/**
+ * Собирает строки трансляции из событий liveresult.
+ *
+ * @param {object} entry матч из выдачи liveresult
+ * @param {Record<string, string>} names названия команд по номеру стороны
+ */
+function liveresultLines(entry, names = {}) {
+  const lines = [];
+  for (const period of entry.events || []) {
+    for (const event of (period && period.events) || []) {
+      const minute = String(event.minute || '').trim();
+      const player = String(event.player_name || '').trim();
+      const score = String(event.score || '').trim();
+      const type = String(event.type || '');
+      let text = '';
+      let goal = false;
+      if (type === 'goal' || type === 'pen') {
+        const assists = (event.assistants || [])
+          .map((assist) => String((assist && (assist.displayname || assist.name)) || '').trim())
+          .filter(Boolean);
+        const tail = assists.length ? ` (${assists.join(', ')})` : '';
+        text = (type === 'pen' ? 'БУЛЛИТ! ' : 'ГОЛ! ') + player + tail;
+        goal = true;
+      } else if (type === 'inout') {
+        const into = String(event.player_in_name || '').trim();
+        const out = String(event.player_out_name || '').trim();
+        text = `Замена вратаря: ${into}${out ? ` вместо ${out}` : ''}`;
+      } else {
+        const title = LIVERESULT_TYPE_TITLES[type] || String(event.type_title || '').trim();
+        if (!title || /^Undefined/.test(title)) continue;
+        text = player ? `${title}: ${player}` : title;
+      }
+      // Имя игрока уже есть в тексте, поэтому в подписи строки — команда.
+      const team = String(names[String(event.team)] || '').trim();
+      lines.push({ minute, score: goal ? score : '', name: team, text, goal });
+    }
+  }
+  // Как и на championat.com: новые события сверху.
+  return lines.reverse();
+}
+
+/**
+ * Ход матча с liveresult.ru — запасной источник для матчей, которые
+ * championat.com не комментирует.
+ *
+ * @param {{home: string, away: string, startDate?: string}} match
+ * @returns {Promise<{lines: object[], url: string} | null>}
+ */
+export async function fetchLiveresultBroadcast(match) {
+  const dateIso = String(match.startDate || '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateIso)) return null;
+  const data = await fetchLiveresultDay(dateIso);
+  const started = Date.parse(match.startDate || '');
+  for (const group of Object.values((data && data.groups) || {})) {
+    if (!group || typeof group !== 'object') continue;
+    for (const entry of Object.values(group.matches || {})) {
+      if (!entry || !entry.team1_name || !entry.team2_name) continue;
+      const direct = sameTeam(entry.team1_name, match.home) && sameTeam(entry.team2_name, match.away);
+      const swapped = sameTeam(entry.team1_name, match.away) && sameTeam(entry.team2_name, match.home);
+      if (!direct && !swapped) continue;
+      // Команды могли играть и накануне: сверяем время начала, если оно известно.
+      const at = Number(entry.dateline) * 1000;
+      if (Number.isFinite(started) && Number.isFinite(at) && Math.abs(at - started) > 12 * 3600 * 1000) {
+        continue;
+      }
+      const names = direct ? { 1: match.home, 2: match.away } : { 1: match.away, 2: match.home };
+      const lines = liveresultLines(entry, names);
+      if (!lines.length) return null;
+      return { lines, url: entry.link ? `${LIVERESULT_BASE}${entry.link}` : LIVERESULT_BASE };
+    }
+  }
+  return null;
+}
+
 /* ------------------------------------------------------------- broadcast --- */
 
 /** Parses a match page rendered with `?text-all`. */
@@ -292,6 +464,8 @@ export function parseMatchPage(html) {
   const teams = allInnerByClass(html, 'match-info__team-name').map((inner) => plainText(inner));
   const status = plainText(innerByClass(html, 'match-info__status'));
   const score = plainText(innerByClass(html, 'match-info__score-total'));
+  // Дата начала матча нужна запасному источнику трансляции (liveresult.ru).
+  const startDate = (/"startDate":"([^"]+)"/.exec(html) || [])[1] || '';
 
   // The broadcast tab body is filled server-side when the page is requested with ?text-all.
   let scope = '';
@@ -337,6 +511,7 @@ export function parseMatchPage(html) {
     score: score.replace(/\s+/g, ' ').trim(),
     broadcast,
     preview,
+    startDate,
   };
 }
 
@@ -345,11 +520,23 @@ export async function fetchMatch(matchId, tournamentId = KHL_TOURNAMENT_ID) {
   const url = `https://www.championat.com/hockey/_superleague/tournament/${tournamentId}/match/${matchId}/?text-all`;
   const html = await fetchText(url);
   const parsed = parseMatchPage(html);
-  return {
+  const match = {
     id: matchId,
     url: `https://www.championat.com/hockey/_superleague/tournament/${tournamentId}/match/${matchId}/`,
     ...parsed,
   };
+  // Championat.com ведёт текстовую трансляцию не для всех матчей: если кроме
+  // анонса ничего нет, берём ход матча с liveresult.ru.
+  if (match.broadcast.length <= 1) {
+    const fallback = await fetchLiveresultBroadcast(match).catch(() => null);
+    if (fallback) {
+      match.broadcast = fallback.lines;
+      match.preview = '';
+      match.broadcastSource = 'liveresult.ru';
+      match.broadcastUrl = fallback.url;
+    }
+  }
+  return match;
 }
 
 /**
