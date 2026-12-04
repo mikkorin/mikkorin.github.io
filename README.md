@@ -14,8 +14,10 @@ GitHub Pages умеет только отдавать статику, а стр�
 1. `scripts/fetch-data.mjs` ходит на championat.com, разбирает список матчей КХЛ,
    текстовую трансляцию и комментарии (Rambler Comments API). Если championat.com
    не ведёт трансляцию матча (кроме анонса ничего нет), ход матча берётся с
-   [liveresult.ru](https://www.liveresult.ru/) — в снимке это помечается
-   `broadcastSource`.
+   [liveresult.ru](https://www.liveresult.ru/) — сначала расширенная трансляция
+   (репортаж комментатора с заголовками периодов), а если её нет — короткий
+   список событий. В снимке это помечается полями `broadcastSource`,
+   `broadcastUrl` и `broadcastExtended`.
 2. Результат складывается в `public/data/snapshot.json`.
 3. `site/` копируется в `public/`, и GitHub Actions публикует `public/` на Pages.
 

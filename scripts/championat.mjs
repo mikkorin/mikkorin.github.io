@@ -383,6 +383,88 @@ async function fetchLiveresultDay(dateIso) {
   return data;
 }
 
+/** Расширенная трансляция обновляется реже: живой матч — 20 с, завершённый — 10 мин. */
+const LIVERESULT_TEXT_TTL_MS = 20000;
+const LIVERESULT_TEXT_FINISHED_TTL_MS = 600000;
+
+/** Кэш страниц матчей с расширенной трансляцией. */
+const liveresultTexts = new Map();
+
+/** Время матча в сообщении: «54:29» либо прочерк, если комментатор его не указал. */
+function liveresultTime(raw) {
+  const time = plainText(raw).replace(/^[—–-]+$/, '').trim();
+  return /^\d{1,3}:\d{2}$/.test(time) ? time : '';
+}
+
+/**
+ * Расширенная текстовая трансляция liveresult — вкладка «Трансляция» на
+ * странице матча. Это подробный репортаж комментатора по минутам, а не
+ * короткий список событий (голы, удаления, замены вратаря).
+ *
+ * @param {string} html страница матча
+ * @returns {object[]} строки в формате championat.com, новые сверху
+ */
+function liveresultTextLines(html) {
+  const pane = /<div class="tab-pane[^"]*" id="txt"/.exec(html);
+  if (!pane) return [];
+  // Вкладка заканчивается там, где начинается следующая.
+  const rest = html.slice(pane.index + pane[0].length);
+  const nextPane = /<div class="tab-pane[^"]*" id="/.exec(rest);
+  const region = nextPane ? rest.slice(0, nextPane.index) : rest.slice(0, 400000);
+
+  const lines = [];
+  // Сообщения разбиты на несколько списков: по периодам и «страницам».
+  for (const list of region.matchAll(/<ul class="txt-messages">([\s\S]*?)<\/ul>/g)) {
+    for (const item of list[1].matchAll(/<li class="(txt-message-period|txt-message)"[^>]*>([\s\S]*?)<\/li>/g)) {
+      if (item[1] === 'txt-message-period') {
+        const title = plainText(item[2]);
+        if (title) lines.push({ minute: '', score: '', name: '', text: title, goal: false, header: true });
+        continue;
+      }
+      const inner = item[2];
+      const bodyStart = inner.indexOf('txt-message-body">');
+      const bodyEnd = inner.lastIndexOf('</div>');
+      const text = bodyStart > -1 && bodyEnd > bodyStart
+        ? plainText(inner.slice(bodyStart + 'txt-message-body">'.length, bodyEnd))
+        : '';
+      if (!text) continue;
+      const time = liveresultTime((/<span class="txt-message-time-text"[^>]*>([\s\S]*?)<\/span>/.exec(inner) || [])[1] || '');
+      const icon = decodeEntities((/<div class="txt-message-icon">\s*<img[^>]*alt="([^"]*)"/.exec(inner) || [])[1] || '').trim();
+      const goal = /описание гола/i.test(icon) || /^го[-о]*л(?![а-яёa-z])/i.test(text);
+      // Счёт комментатор пишет в начале сообщения: «ГО-О-О-ОЛ!!! 3:5!!!».
+      const found = goal ? /(\d{1,2})\s*:\s*(\d{1,2})/.exec(text.slice(0, 80)) : null;
+      lines.push({
+        minute: time,
+        score: found ? `${found[1]}:${found[2]}` : '',
+        name: /описание гола/i.test(icon) ? 'Гол' : icon,
+        text,
+        goal,
+      });
+    }
+  }
+  return lines;
+}
+
+/**
+ * Загружает расширенную трансляцию матча (с кэшем на время обновления).
+ *
+ * @param {string} link ссылка на страницу матча
+ * @param {boolean} finished матч уже завершён
+ * @returns {Promise<object[]>}
+ */
+async function fetchLiveresultText(link, finished) {
+  const hit = liveresultTexts.get(link);
+  const ttl = finished ? LIVERESULT_TEXT_FINISHED_TTL_MS : LIVERESULT_TEXT_TTL_MS;
+  if (hit && Date.now() - hit.at < ttl) return hit.lines;
+  const lines = liveresultTextLines(await fetchText(`${LIVERESULT_BASE}${link}`));
+  liveresultTexts.set(link, { at: Date.now(), lines });
+  if (liveresultTexts.size > 16) {
+    const oldest = liveresultTexts.keys().next().value;
+    if (oldest !== undefined) liveresultTexts.delete(oldest);
+  }
+  return lines;
+}
+
 /**
  * Собирает строки трансляции из событий liveresult.
  *
@@ -426,10 +508,11 @@ function liveresultLines(entry, names = {}) {
 
 /**
  * Ход матча с liveresult.ru — запасной источник для матчей, которые
- * championat.com не комментирует.
+ * championat.com не комментирует. Сначала берётся расширенная трансляция
+ * (репортаж комментатора), а если её нет — короткий список событий.
  *
  * @param {{home: string, away: string, startDate?: string}} match
- * @returns {Promise<{lines: object[], url: string} | null>}
+ * @returns {Promise<{lines: object[], url: string, extended: boolean} | null>}
  */
 export async function fetchLiveresultBroadcast(match) {
   const dateIso = String(match.startDate || '').slice(0, 10);
@@ -449,9 +532,19 @@ export async function fetchLiveresultBroadcast(match) {
         continue;
       }
       const names = direct ? { 1: match.home, 2: match.away } : { 1: match.away, 2: match.home };
+      const link = entry.txt_link || entry.link || '';
+      const url = link ? `${LIVERESULT_BASE}${link}` : LIVERESULT_BASE;
+      // Расширенная трансляция есть только у матчей с txt_link. До начала матча
+      // страницу не запрашиваем: сообщений там всё равно нет.
+      const hasEvents = (entry.events || []).some((period) => ((period && period.events) || []).length > 0);
+      const begun = Number(entry.dateline) * 1000 <= Date.now();
+      if (entry.txt_link && (hasEvents || begun)) {
+        const text = await fetchLiveresultText(link, Boolean(entry.is_finished)).catch(() => []);
+        if (text.length) return { lines: text, url, extended: true };
+      }
       const lines = liveresultLines(entry, names);
       if (!lines.length) return null;
-      return { lines, url: entry.link ? `${LIVERESULT_BASE}${entry.link}` : LIVERESULT_BASE };
+      return { lines, url, extended: false };
     }
   }
   return null;
@@ -526,7 +619,8 @@ export async function fetchMatch(matchId, tournamentId = KHL_TOURNAMENT_ID) {
     ...parsed,
   };
   // Championat.com ведёт текстовую трансляцию не для всех матчей: если кроме
-  // анонса ничего нет, берём ход матча с liveresult.ru.
+  // анонса ничего нет, берём ход матча с liveresult.ru — расширенный репортаж,
+  // а при его отсутствии короткий список событий.
   if (match.broadcast.length <= 1) {
     const fallback = await fetchLiveresultBroadcast(match).catch(() => null);
     if (fallback) {
@@ -534,6 +628,7 @@ export async function fetchMatch(matchId, tournamentId = KHL_TOURNAMENT_ID) {
       match.preview = '';
       match.broadcastSource = 'liveresult.ru';
       match.broadcastUrl = fallback.url;
+      match.broadcastExtended = Boolean(fallback.extended);
     }
   }
   return match;

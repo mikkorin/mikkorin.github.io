@@ -320,6 +320,11 @@
         body.appendChild(note);
       } else {
         lines.forEach(function (line) {
+          // Заголовки периодов расширенной трансляции liveresult.ru.
+          if (line.header) {
+            body.appendChild(create('div', 'line line-header', line.text));
+            return;
+          }
           var row = create('div', 'line');
           if (line.goal) row.classList.add('line-goal');
           row.appendChild(create('div', 'line-minute', line.minute || ''));
@@ -344,8 +349,18 @@
     if (detail && detail.score) parts.push('Счёт: ' + detail.score);
     parts.push('Обновлено в ' + clockTime(new Date(state.updatedAt || state.generatedAt || Date.now())));
     // Championat.com ведёт трансляцию не для всех матчей — тогда ход матча берётся с liveresult.ru.
-    if (detail && detail.broadcastSource) parts.push('источник: ' + detail.broadcastSource);
+    if (detail && detail.broadcastSource) {
+      parts.push('источник: ' + detail.broadcastSource + (detail.broadcastExtended ? ', расширенная трансляция' : ''));
+    }
     el.broadcastFoot.textContent = parts.join(' · ');
+    if (detail && detail.broadcastUrl) {
+      var sourceLink = create('a', null, 'трансляция на liveresult.ru');
+      sourceLink.href = detail.broadcastUrl;
+      sourceLink.target = '_blank';
+      sourceLink.rel = 'noopener noreferrer';
+      el.broadcastFoot.appendChild(document.createTextNode(' · '));
+      el.broadcastFoot.appendChild(sourceLink);
+    }
 
     el.matchLink.href = (detail && detail.url) || match.url || '#';
     el.matchStatus.textContent = liveNow

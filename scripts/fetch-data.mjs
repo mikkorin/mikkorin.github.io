@@ -77,6 +77,9 @@ async function main() {
         score: detail.score,
         broadcast: detail.broadcast,
         preview: detail.preview,
+        broadcastSource: detail.broadcastSource,
+        broadcastUrl: detail.broadcastUrl,
+        broadcastExtended: detail.broadcastExtended,
         comments: comments.roots,
         commentsTotal: comments.total,
       };
