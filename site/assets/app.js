@@ -1,15 +1,16 @@
 /**
  * Клиент статической версии «Хоккей на Чемпионате».
  *
- * По умолчанию данные приходят из data/snapshot.json — его собирает
- * scripts/fetch-data.mjs на GitHub Actions. Браузер сам не может ходить на
- * championat.com: страницы не отдают CORS-заголовки, а Rambler Comments
- * принимает запросы только с Origin championat.com.
+ * Данные — список матчей КХЛ, счёт, статусы и текстовые трансляции с
+ * liveresult.ru. Браузер сам не может ходить на liveresult.ru: страницы не
+ * отдают CORS-заголовки, поэтому их разбирает сервер.
  *
- * Если перед подключением скрипта задать window.API_BASE (например,
- * https://example.com), клиент переключится на живой бэкенд по маршрутам
- * /api/matches, /api/match/:id, /api/comments/:id — это тот же контракт,
- * что у Mini App. Пустая строка означает «живой API на том же origin».
+ * По умолчанию данные приходят из data/snapshot.json — его собирает
+ * scripts/fetch-data.mjs на GitHub Actions. Если задать window.API_BASES
+ * (массив адресов) или window.API_BASE (строку), клиент сначала пробует живой
+ * бэкенд по маршрутам /api/matches, /api/match/:id и /api/feed[/:id] — это тот
+ * же контракт, что у Mini App. Пустая строка означает «живой API на том же
+ * origin».
  */
 (function () {
   'use strict';
@@ -46,22 +47,19 @@
     liveBroken: false,
     snapshotMode: false,
     detail: null,
-    comments: null,
     generatedAt: null,
     updatedAt: null,
     // До какого момента сервер просит не дёргать API.
     cooldownUntil: 0,
-    // Последний ответ feed: два таймера страницы не должны делать два запроса.
+    // Последний ответ feed: повторный запрос в течение трёх секунд не нужен.
     feedCache: null,
     // Запрос feed, который сейчас в полёте: к нему можно присоединиться.
     feedPending: null,
     intervals: {
       broadcast: DEFAULT_INTERVAL_MS,
-      comments: DEFAULT_INTERVAL_MS,
     },
     timers: {
       broadcast: null,
-      comments: null,
     },
   };
 
@@ -76,10 +74,6 @@
     broadcastFoot: document.getElementById('broadcast-foot'),
     broadcastRefresh: document.getElementById('broadcast-refresh'),
     broadcastInterval: document.getElementById('broadcast-interval'),
-    commentsBody: document.getElementById('comments-body'),
-    commentsFoot: document.getElementById('comments-foot'),
-    commentsRefresh: document.getElementById('comments-refresh'),
-    commentsInterval: document.getElementById('comments-interval'),
   };
 
   /* ------------------------------------------------------------- helpers --- */
@@ -116,19 +110,6 @@
       suffix += ' · пауза ' + clockTime(new Date(state.cooldownUntil));
     }
     return 'Данные обновлены в ' + stamp + suffix;
-  }
-
-  function relative(iso) {
-    if (!iso) return '';
-    var date = new Date(iso);
-    if (isNaN(date.getTime())) return '';
-    var minutes = Math.round((Date.now() - date.getTime()) / 60000);
-    if (minutes < 1) return 'только что';
-    if (minutes < 60) return minutes + ' мин назад';
-    var hours = Math.round(minutes / 60);
-    if (hours < 24) return hours + ' ч назад';
-    var days = Math.round(hours / 24);
-    return days + ' дн назад';
   }
 
   function setBusy(button, busy) {
@@ -186,15 +167,9 @@
     return diff > 0 && diff <= SOON_WINDOW_MS;
   }
 
-  /** Матч идёт: идёт период, перерыв, буллит, овертайм. */
-  function isLiveStatus(status) {
-    return /период|тайм|таймаут|буллит|овертайм|перерыв/i.test(status || '');
-  }
-
+  /** Матч идёт: сервер помечает такие матчи флагом live. */
   function isLive(match) {
-    if (!match) return false;
-    if (match.live) return true;
-    return isLiveStatus(match.status);
+    return Boolean(match && match.live);
   }
 
   /** Статус матча с учётом окна «скоро начнётся». */
@@ -308,7 +283,7 @@
     if (!detail) {
       var missing = create('p', 'state');
       missing.textContent =
-        'Подробности этого матча попадут в следующую сборку. Пока можно смотреть трансляцию на Championat.com.';
+        'Подробности этого матча попадут в следующую сборку. Пока можно смотреть трансляцию на liveresult.ru.';
       body.appendChild(missing);
     } else {
       var lines = detail.broadcast || [];
@@ -340,15 +315,12 @@
       }
     }
 
-    // Статус со страницы матча точнее, чем в списке: там «1-й период», «2-й период»,
-    // «Овертайм», а в списке — только «Не начался» или «Завершён».
     var status = (detail && detail.status) || statusOf(match);
-    var liveNow = isLive(match) || isLiveStatus(status);
+    var liveNow = isLive(match) || Boolean(detail && detail.live);
     var parts = [];
     if (status) parts.push('Статус: ' + status);
     if (detail && detail.score) parts.push('Счёт: ' + detail.score);
     parts.push('Обновлено в ' + clockTime(new Date(state.updatedAt || state.generatedAt || Date.now())));
-    // Championat.com ведёт трансляцию не для всех матчей — тогда ход матча берётся с liveresult.ru.
     if (detail && detail.broadcastSource) {
       parts.push('источник: ' + detail.broadcastSource + (detail.broadcastExtended ? ', расширенная трансляция' : ''));
     }
@@ -368,65 +340,6 @@
       : status || 'матч не выбран';
     el.matchStatus.classList.toggle('badge-live', liveNow);
     el.matchStatus.classList.toggle('badge-soon', !liveNow && startsSoon(match));
-  }
-
-  function renderComments() {
-    var match = currentMatch();
-    var comments = state.comments;
-    var body = el.commentsBody;
-    clear(body);
-
-    function renderNode(comment) {
-      var node = create('div', 'comment');
-      var head = create('div', 'comment-head');
-      head.appendChild(create('span', 'comment-author', comment.author));
-      head.appendChild(create('span', null, relative(comment.createdAt)));
-      head.appendChild(create('span', null, clockTime(new Date(comment.createdAt))));
-      node.appendChild(head);
-      node.appendChild(create('p', 'comment-text', comment.text));
-      if (comment.children && comment.children.length) {
-        var children = create('div', 'comment-children');
-        comment.children.forEach(function (child) {
-          children.appendChild(renderNode(child));
-        });
-        node.appendChild(children);
-      }
-      return node;
-    }
-
-    var roots = (comments && comments.roots) || [];
-    if (!comments) {
-      var missing = create('p', 'state');
-      missing.textContent =
-        'Комментарии к этому матчу появятся в следующей сборке. Пока их можно читать на Championat.com.';
-      body.appendChild(missing);
-    } else if (!roots.length) {
-      var empty = create('p', 'state');
-      empty.textContent = 'Комментариев к этому матчу пока нет.';
-      body.appendChild(empty);
-    } else {
-      roots.forEach(function (comment) {
-        body.appendChild(renderNode(comment));
-      });
-    }
-
-    el.commentsFoot.textContent = '';
-    if (comments) {
-      el.commentsFoot.appendChild(
-        document.createTextNode(
-          'Всего комментариев: ' +
-            (comments.total || roots.length) +
-            ' · обновлено в ' +
-            clockTime(new Date(state.updatedAt || state.generatedAt || Date.now())) +
-            ' · ',
-        ),
-      );
-    }
-    var link = create('a', null, 'Открыть комментарии на Championat.com');
-    link.href = (comments && comments.sourceUrl) || (match && match.url) || '#';
-    link.target = '_blank';
-    link.rel = 'noopener noreferrer';
-    el.commentsFoot.appendChild(link);
   }
 
   /* -------------------------------------------------------------- loading --- */
@@ -547,10 +460,8 @@
       var entry = state.matches[i];
       if (entry.id !== matchId) continue;
       if (detail.score) entry.score = detail.score;
-      if (detail.status) {
-        entry.status = detail.status;
-        entry.live = isLiveStatus(detail.status);
-      }
+      if (detail.status) entry.status = detail.status;
+      entry.live = Boolean(detail.live);
       return;
     }
   }
@@ -583,24 +494,17 @@
       state.detail = payload.match;
       syncMatchFromDetail(state.matchId, payload.match);
     }
-    if (payload.comments) {
-      state.comments = {
-        roots: payload.comments.roots || [],
-        total: payload.comments.total || 0,
-        sourceUrl: payload.comments.sourceUrl || null,
-      };
-    }
     state.snapshotMode = false;
   }
 
   /**
-   * Один запрос на всё: список матчей, трансляция и комментарии.
+   * Один запрос на всё: список матчей и трансляция выбранного матча.
    * Серверы, где такого маршрута нет, отвечают 404 — тогда клиент
-   * возвращается к трём отдельным запросам.
+   * возвращается к двум отдельным запросам.
    */
   function loadFeed(force) {
     if (!state.feedSupported) return Promise.resolve(false);
-    // Таймеры трансляции и комментариев срабатывают почти одновременно:
+    // Таймеры списка и трансляции срабатывают почти одновременно:
     // второму отдаём свежий ответ первого, чтобы не жечь вызовы функции.
     var cached = state.feedCache;
     if (!force && cached && cached.id === state.matchId && Date.now() - cached.at < FEED_REUSE_MS) {
@@ -643,35 +547,13 @@
     return promise;
   }
 
-  /** Загружает комментарии выбранного матча. */
-  function loadComments(matchId, force) {
-    return tryLive(function (base) {
-      return getJson(apiUrl(base, 'comments', matchId, force)).then(function (payload) {
-        state.comments = {
-          roots: payload.roots || [],
-          total: payload.total || 0,
-          sourceUrl: payload.sourceUrl || null,
-        };
-        state.updatedAt = payload.updatedAt || state.updatedAt;
-      });
-    }).then(function (ok) {
-      if (ok) return;
-      if (state.cooldownUntil > Date.now()) return; // пауза: оставляем прежние данные
-      var detail = state.details[matchId] || null;
-      state.comments = detail
-        ? { roots: detail.comments || [], total: detail.commentsTotal || 0, sourceUrl: detail.url || null }
-        : null;
-    }, keepOnRateLimit);
-  }
-
-  /** Полное обновление: список, трансляция и комментарии. */
+  /** Полное обновление: список матчей и трансляция. */
   function refreshAll(force) {
-    // Сначала пробуем один общий запрос — он дешевле трёх отдельных.
+    // Сначала пробуем один общий запрос — он дешевле двух отдельных.
     return loadFeed(force).then(function (usedFeed) {
       if (usedFeed) {
         renderMatchOptions();
         renderBroadcast();
-        renderComments();
         el.globalMeta.textContent = metaText();
         return;
       }
@@ -679,14 +561,12 @@
         .then(function () {
           renderMatchOptions();
           el.globalMeta.textContent = metaText();
-          return Promise.all([loadDetail(state.matchId, force), loadComments(state.matchId, force)]).then(
-            function () {
-              // Счёт и статус подтягиваются из страницы матча — рисуем подписи после неё.
-              renderMatchOptions();
-              renderBroadcast();
-              renderComments();
-            },
-          );
+          return loadDetail(state.matchId, force);
+        })
+        .then(function () {
+          // Счёт и статус подтягиваются из страницы матча — рисуем подписи после неё.
+          renderMatchOptions();
+          renderBroadcast();
         });
     });
   }
@@ -696,7 +576,6 @@
       if (usedFeed) {
         renderMatchOptions();
         renderBroadcast();
-        renderComments();
         return;
       }
       return loadMatches(force)
@@ -708,23 +587,6 @@
           // Подписи перерисовываем после детализации: счёт и статус подтягиваются из неё.
           renderMatchOptions();
           renderBroadcast();
-        });
-    });
-  }
-
-  function refreshComments(force) {
-    return loadFeed(force).then(function (usedFeed) {
-      if (usedFeed) {
-        renderMatchOptions();
-        renderComments();
-        return;
-      }
-      return loadMatches(force)
-        .then(function () {
-          return loadComments(state.matchId, force);
-        })
-        .then(function () {
-          renderComments();
         });
     });
   }
@@ -773,7 +635,6 @@
       /* хеш не критичен */
     }
     renderBroadcast();
-    renderComments();
     // Данные нового матча подгружаем сразу, не дожидаясь автообновления.
     refreshBroadcast(false).catch(function () {});
   });
@@ -789,26 +650,9 @@
       });
   });
 
-  el.commentsRefresh.addEventListener('click', function () {
-    setBusy(el.commentsRefresh, true);
-    refreshComments(true)
-      .catch(function (error) {
-        showState(el.commentsBody, 'Не удалось обновить комментарии: ' + errorText(error), true);
-      })
-      .then(function () {
-        setBusy(el.commentsRefresh, false);
-      });
-  });
-
   el.broadcastInterval.addEventListener('change', function () {
     applyInterval('broadcast', el.broadcastInterval.value, function () {
       refreshBroadcast(false);
-    });
-  });
-
-  el.commentsInterval.addEventListener('change', function () {
-    applyInterval('comments', el.commentsInterval.value, function () {
-      refreshComments(false);
     });
   });
 
@@ -831,7 +675,6 @@
   }
 
   skeleton(el.broadcastBody, 3);
-  skeleton(el.commentsBody, 3);
 
   loadMatches(false)
     .then(function () {
@@ -846,25 +689,18 @@
         if (usedFeed) {
           renderMatchOptions();
           renderBroadcast();
-          renderComments();
           return;
         }
-        return Promise.all([loadDetail(state.matchId, false), loadComments(state.matchId, false)]).then(
-          function () {
-            // Счёт и статус подтягиваются со страницы матча — рисуем подписи после неё.
-            renderMatchOptions();
-            renderBroadcast();
-            renderComments();
-          },
-        );
+        return loadDetail(state.matchId, false).then(function () {
+          // Счёт и статус подтягиваются со страницы матча — рисуем подписи после неё.
+          renderMatchOptions();
+          renderBroadcast();
+        });
       });
     })
     .then(function () {
       scheduleAuto('broadcast', function () {
         refreshBroadcast(false);
-      });
-      scheduleAuto('comments', function () {
-        refreshComments(false);
       });
       // Страницу открыли в паузе сервера (например, F5 несколько раз подряд):
       // ждём конца паузы и догружаем данные, чтобы не показывать пустоту.
@@ -876,7 +712,6 @@
     })
     .catch(function (error) {
       clear(el.broadcastBody);
-      clear(el.commentsBody);
       showState(el.broadcastBody, 'Не удалось загрузить матчи КХЛ: ' + errorText(error), true);
     });
 })();

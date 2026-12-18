@@ -237,15 +237,12 @@ select {
 
 .panels {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
   align-items: start;
 }
 
 @media (max-width: 480px) {
-  .panels {
-    grid-template-columns: minmax(0, 1fr);
-  }
   .app {
     padding: 16px;
   }
@@ -365,42 +362,6 @@ select {
   border: 1px solid var(--mcode-border);
   font-size: 12px;
   color: var(--mcode-text-muted);
-}
-
-.comment {
-  padding: 12px 16px;
-  border-bottom: 1px solid var(--mcode-border);
-}
-
-.comment:last-child {
-  border-bottom: 0;
-}
-
-.comment-head {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  align-items: baseline;
-  font-size: 12px;
-  color: var(--mcode-text-subtle);
-}
-
-.comment-author {
-  color: var(--mcode-text-muted);
-  font-weight: 500;
-}
-
-.comment-text {
-  margin: 4px 0 0;
-  font-size: 14px;
-  line-height: 21px;
-  overflow-wrap: anywhere;
-}
-
-.comment-children {
-  margin-left: 16px;
-  padding-left: 12px;
-  border-left: 2px solid var(--mcode-border);
 }
 
 .state {

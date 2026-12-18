@@ -5,19 +5,17 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta
       name="description"
-      content="Хоккей на Чемпионате — текстовые трансляции матчей КХЛ и комментарии с Championat.com"
+      content="Хоккей на Чемпионате — текстовые трансляции матчей КХЛ с liveresult.ru"
     />
     <title>Хоккей на Чемпионате</title>
-    <link rel="stylesheet" href="assets/styles.css?v=20261204e" />
+    <link rel="stylesheet" href="assets/styles.css?v=20261216a" />
   </head>
   <body>
     <div class="app">
       <header class="app-header">
         <div>
           <h1 class="app-title">Хоккей на Чемпионате</h1>
-          <p class="app-subtitle">
-            Текстовые трансляции матчей КХЛ и комментарии с Championat.com
-          </p>
+          <p class="app-subtitle">Текстовые трансляции матчей КХЛ · данные liveresult.ru</p>
         </div>
         <div class="app-actions">
           <span class="meta" id="global-meta" role="status"></span>
@@ -58,24 +56,6 @@
               <div class="panel-body" id="broadcast-body"></div>
               <p class="panel-foot" id="broadcast-foot"></p>
             </section>
-
-            <section class="panel" aria-labelledby="comments-title">
-              <header class="panel-head">
-                <h2 id="comments-title">Комментарии</h2>
-                <div class="panel-actions">
-                  <label class="sr-only" for="comments-interval">Интервал автообновления комментариев</label>
-                  <select class="interval-select" id="comments-interval">
-                    <option value="10000">10 сек</option>
-                    <option value="30000" selected>30 сек</option>
-                    <option value="60000">1 мин</option>
-                    <option value="0">Отключить</option>
-                  </select>
-                  <button class="btn" id="comments-refresh" type="button">Обновить</button>
-                </div>
-              </header>
-              <div class="panel-body" id="comments-body"></div>
-              <p class="panel-foot" id="comments-foot"></p>
-            </section>
           </div>
         </section>
       </main>
@@ -83,8 +63,8 @@
       <footer class="footer-note">
         <p>
           Данные: публичные страницы
-          <a href="https://www.championat.com/hockey/_superleague.html" target="_blank" rel="noopener noreferrer"
-            >championat.com</a
+          <a href="https://www.liveresult.ru/hockey/matches" target="_blank" rel="noopener noreferrer"
+            >liveresult.ru</a
           >. Данные обновляются автоматически; время последнего обновления — в правом верхнем углу.
         </p>
       </footer>
@@ -100,6 +80,6 @@
         { base: 'https://championat-live.mikkorin.workers.dev', style: 'path' },
       ];
     </script>
-    <script src="assets/app.js?v=20261204e" defer></script>
+    <script src="assets/app.js?v=20261216a" defer></script>
   </body>
 </html>

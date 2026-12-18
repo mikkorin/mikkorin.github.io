@@ -2,11 +2,11 @@
 /**
  * Сборка статического снимка данных для сайта «Хоккей на Чемпионате».
  *
- * GitHub Pages не умеет исполнять серверный код, а страницы championat.com
- * не отдают CORS-заголовки, поэтому браузер не может забрать их сам.
- * Скрипт заранее ходит на championat.com, разбирает страницы теми же
- * парсерами, что использует Mini App, и складывает результат в
- * public/data/snapshot.json. Сайт затем читает этот файл.
+ * GitHub Pages не умеет исполнять серверный код, а страницы liveresult.ru не
+ * отдают CORS-заголовки, поэтому браузер не может забрать их сам. Скрипт
+ * заранее ходит на liveresult.ru, разбирает страницы теми же парсерами, что
+ * использует Mini App, и складывает результат в public/data/snapshot.json.
+ * Сайт читает этот файл, когда живой API недоступен.
  *
  * Запуск: node scripts/fetch-data.mjs
  */
@@ -15,44 +15,34 @@ import { cp, mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { enrichLiveMatches, fetchComments, fetchMatch, fetchMatches } from './championat.mjs';
+import { fetchMatch, fetchMatches, moscowToday } from './championat.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const SITE = join(ROOT, 'site');
 const PUBLIC = join(ROOT, 'public');
 
-/** Сколько матчей получают полную трансляцию и комментарии. */
-const MAX_DETAIL = 4;
+/** Сколько матчей получают полную трансляцию. */
+const MAX_DETAIL = 6;
 /** Сколько последних завершённых матчей добавлять к сегодняшним. */
-const RECENT_COUNT = 2;
+const RECENT_COUNT = 3;
 
-/** Сегодняшняя дата по московскому времени, в формате dd.mm.yyyy. */
-function moscowToday() {
-  try {
-    return new Intl.DateTimeFormat('ru-RU', {
-      day: '2-digit',
-      month: '2-digit',
-      year: 'numeric',
-      timeZone: 'Europe/Moscow',
-    }).format(new Date());
-  } catch {
-    return '';
-  }
+/** Сегодняшняя дата по московскому времени в формате `ГГГГ-ММ-ДД`. */
+function moscowTodayIso() {
+  return new Date(Date.now() + 3 * 60 * 60 * 1000).toISOString().slice(0, 10);
 }
 
 async function main() {
   const startedAt = Date.now();
   const matches = await fetchMatches();
-  // Таблица матчей championat.com заморожена — уточняем идущие и стартующие.
-  await enrichLiveMatches(matches, 5);
   const today = moscowToday();
+  const todayIso = moscowTodayIso();
 
   // Сегодняшние матчи, идущий матч и пара последних завершённых —
   // это то, что реально смотрят чаще всего.
   const todays = matches.filter((m) => m.date === today);
   const live = matches.filter((m) => m.live);
   const recent = matches
-    .filter((m) => m.played && m.date < today)
+    .filter((m) => m.played && String(m.startsAt || '').slice(0, 10) < todayIso)
     .slice(-RECENT_COUNT);
 
   const chosen = [];
@@ -67,7 +57,6 @@ async function main() {
   for (const match of detailed) {
     try {
       const detail = await fetchMatch(match.id);
-      const comments = await fetchComments(match.id);
       details[match.id] = {
         id: match.id,
         url: detail.url,
@@ -75,17 +64,15 @@ async function main() {
         away: detail.away,
         status: detail.status,
         score: detail.score,
+        live: detail.live,
         broadcast: detail.broadcast,
         preview: detail.preview,
+        startDate: detail.startDate,
         broadcastSource: detail.broadcastSource,
         broadcastUrl: detail.broadcastUrl,
         broadcastExtended: detail.broadcastExtended,
-        comments: comments.roots,
-        commentsTotal: comments.total,
       };
-      console.log(
-        `  ${match.id} ${detail.home} — ${detail.away}: событий ${detail.broadcast.length}, комментариев ${comments.total}`,
-      );
+      console.log(`  ${match.id} ${detail.home} — ${detail.away}: событий ${detail.broadcast.length}`);
     } catch (error) {
       console.warn(`  ${match.id}: не удалось собрать данные — ${error.message}`);
     }

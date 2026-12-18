@@ -1,24 +1,25 @@
 // @ts-check
 /**
- * Data access for the "Новости Чемпионата" Mini App.
+ * Данные «Хоккей на Чемпионате»: список матчей КХЛ, счёт, статусы и текстовые
+ * трансляции с liveresult.ru.
  *
- * Every source below is public championat.com content:
- *  - The KHL section page for the match picker (schedule + live table).
- *  - A single match page rendered with `?text-all` for the text broadcast.
- *  - The Rambler Comments widget API that championat.com embeds for match comments.
+ * Championat.com с декабря 2026 отдаёт серверным запросам заглушку «Вход через
+ * SberID» (в браузере сайт при этом открывается), поэтому больше не
+ * используется. Комментарии championat.com тоже недоступны: их API требует id
+ * матча с championat.com, а сопоставить его с liveresult.ru нельзя.
+ *
+ *  - Список матчей: страница матчей за дату `/hockey/matches?date=ГГГГ-ММ-ДД`.
+ *    В её выдаче есть всё нужное — время, команды, счёт, статус и ссылка.
+ *  - Текстовая трансляция: вкладка «Трансляция» страницы матча — подробный
+ *    репортаж комментатора; если его нет, берётся короткий список событий.
  */
 
 import { request as nodeHttpRequest } from 'node:http';
 import { request as nodeHttpsRequest } from 'node:https';
+import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
 
-export const USER_AGENT =
-  'ChampionatNewsMiniApp/1.0 (Mini App reading public championat.com pages)';
-
-const KHL_SECTION_URL = 'https://www.championat.com/hockey/_superleague.html';
-const KHL_TOURNAMENT_ID = '7092';
-const KHL_TOURNAMENT_PATH = `/hockey/_superleague/tournament/${KHL_TOURNAMENT_ID}/`;
-const COMMENTS_URL = 'https://comments.rambler.ru/api/v2/json/get_comments';
-const COMMENTS_APP_ID = 5;
+const USER_AGENT =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36';
 
 const REQUEST_TIMEOUT_MS = 20000;
 
@@ -36,17 +37,32 @@ function rawRequest(url, { method = 'GET', headers = {}, body = null, timeoutMs 
     const library = target.protocol === 'http:' ? nodeHttpRequest : nodeHttpsRequest;
     const request = library(
       target,
-      { method, headers: { 'user-agent': USER_AGENT, ...headers }, timeout: timeoutMs },
+      {
+        method,
+        // Сжатые ответы в десять раз меньше: страница матчей за день — 2 МБ против 200 КБ.
+        headers: { 'user-agent': USER_AGENT, 'accept-encoding': 'gzip, deflate, br', ...headers },
+        timeout: timeoutMs,
+      },
       (response) => {
+        const encoding = String(response.headers['content-encoding'] || '').toLowerCase();
+        const decoder = encoding === 'gzip'
+          ? createGunzip()
+          : encoding === 'deflate'
+            ? createInflate()
+            : encoding === 'br'
+              ? createBrotliDecompress()
+              : null;
+        const source = decoder ? response.pipe(decoder) : response;
         const chunks = [];
-        response.on('data', (chunk) => chunks.push(chunk));
-        response.on('end', () => {
+        source.on('data', (chunk) => chunks.push(chunk));
+        source.on('end', () => {
           resolve({
             status: response.statusCode ?? 0,
             headers: response.headers,
             body: Buffer.concat(chunks),
           });
         });
+        source.on('error', reject);
       },
     );
     request.on('timeout', () => request.destroy(new Error('Истекло время ожидания ответа')));
@@ -99,7 +115,6 @@ const NAMED_ENTITIES = {
   ldquo: '“',
   rdquo: '”',
   deg: '°',
-  laquo_ru: '«',
 };
 
 /** Decodes XML/HTML entities, including numeric ones. */
@@ -125,188 +140,45 @@ export function plainText(html) {
   return decodeEntities(
     String(html ?? '')
       .replace(/<[^>]*>/g, ' ')
-      .replace(/[\s ]+/g, ' '),
+      .replace(/[\s ]+/g, ' '),
   ).trim();
 }
 
-/**
- * Возвращает текст элемента, найденного по CSS-классу.
- *
- * Раньше здесь искали HTML-тег с именем класса (например, <livetable-event__status>),
- * чего в разметке championat.com нет: это классы, а не теги. Из-за этого статус
- * live-таблицы всегда был пустым и подменялся на «Не начался».
- */
-function classText(html, className) {
-  return plainText(innerByClass(html, className));
-}
-
-/* --------------------------------------------------------- HTML scanning --- */
-
-/** Yields every opening tag of `tagName` together with its class tokens. */
-function* elements(html, tagName) {
-  const re = new RegExp(`<${tagName}\\b[^>]*>`, 'g');
-  let match;
-  while ((match = re.exec(html)) !== null) {
-    const tag = match[0];
-    const classAttr = /class="([^"]*)"/.exec(tag)?.[1] ?? '';
-    yield {
-      tokens: classAttr.split(/\s+/).filter(Boolean),
-      dataType: /data-type="([^"]*)"/.exec(tag)?.[1] ?? '',
-      start: match.index,
-      contentStart: match.index + tag.length,
-    };
+/** Today's date on the Moscow clock, as `dd.mm.yyyy`. */
+export function moscowToday() {
+  try {
+    return new Intl.DateTimeFormat('ru-RU', {
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+      timeZone: 'Europe/Moscow',
+    }).format(new Date());
+  } catch {
+    return '';
   }
-}
-
-/** Returns the inner HTML of the element that opens at `contentStart`, honouring nesting. */
-function innerOf(html, contentStart, tagName) {
-  const re = new RegExp(`<(/)?${tagName}\\b[^>]*>`, 'g');
-  re.lastIndex = contentStart;
-  let depth = 1;
-  let match;
-  while ((match = re.exec(html)) !== null) {
-    if (match[1] === '/') {
-      depth -= 1;
-      if (depth === 0) return html.slice(contentStart, match.index);
-    } else {
-      depth += 1;
-    }
-  }
-  return html.slice(contentStart);
-}
-
-/** Finds the first element carrying `className` and returns its inner HTML. */
-function innerByClass(html, className, from = 0) {
-  for (const tagName of ['div', 'span', 'p', 'td', 'li']) {
-    for (const element of elements(html, tagName)) {
-      if (element.start < from) continue;
-      if (element.tokens.includes(className)) return innerOf(html, element.contentStart, tagName);
-    }
-  }
-  return '';
-}
-
-/** Finds every element carrying `className` and returns their inner HTML. */
-function allInnerByClass(html, className) {
-  const found = [];
-  for (const tagName of ['div', 'span']) {
-    for (const element of elements(html, tagName)) {
-      if (element.tokens.includes(className)) found.push(innerOf(html, element.contentStart, tagName));
-    }
-  }
-  return found;
-}
-
-
-/** Reads "21.11.2026 14:00" (Moscow time) as an ISO timestamp. */
-export function moscowTimestamp(dateText, timeText) {
-  const date = /^(\d{2})\.(\d{2})\.(\d{4})$/.exec(dateText ?? '');
-  const time = /^(\d{1,2}):(\d{2})$/.exec((timeText ?? '').trim());
-  if (!date || !time) return null;
-  const [, day, month, year] = date;
-  const [, hour, minute] = time;
-  return `${year}-${month}-${day}T${hour.padStart(2, '0')}:${minute}:00+03:00`;
-}
-
-/* ---------------------------------------------------------------- matches --- */
-
-/** Parses the KHL section page into a match list. */
-export function parseMatchList(html) {
-  const live = new Map();
-  for (const match of html.matchAll(/<li class="livetable-event">([\s\S]*?)<\/li>/g)) {
-    const block = match[1];
-    const href = /href="([^"]*match\/(\d+)\/[^"]*)"/.exec(block);
-    if (!href) continue;
-    const teams = [...block.matchAll(/team-name">([\s\S]*?)<\/span>/g)].map((m) => plainText(m[1]));
-    live.set(href[2], {
-      url: href[1].startsWith('http') ? href[1] : `https://www.championat.com${href[1]}`,
-      teams,
-      score: classText(block, 'livetable-event__result'),
-      status: classText(block, 'livetable-event__status'),
-      time: classText(block, 'livetable-event__time'),
-    });
-  }
-
-  const matches = [];
-  const seen = new Set();
-  for (const match of html.matchAll(
-    /<tr class="stat-results__row"([^>]*)>([\s\S]*?)<\/tr>/g,
-  )) {
-    const attributes = match[1] ?? '';
-    const block = match[2];
-    const href = /href="([^"]*match\/(\d+)\/[^"]*)"/.exec(block);
-    if (!href || !href[1].includes(KHL_TOURNAMENT_PATH)) continue;
-    const id = href[2];
-    if (seen.has(id)) continue;
-    seen.add(id);
-
-    const dateTimeCell = /stat-results__date-time[^>]*>([\s\S]*?)<\/td>/.exec(block);
-    const rawDateTime = dateTimeCell ? plainText(dateTimeCell[1]) : '';
-    const [dateText, timeText] = rawDateTime.split(' ').filter(Boolean);
-    const teams = [...block.matchAll(/table-item__name">([\s\S]*?)<\/span>/g)].map((m) =>
-      plainText(m[1]),
-    );
-    const scoreCell = /stat-results__count-main">([\s\S]*?)<\/span>/.exec(block);
-    const score = scoreCell ? plainText(scoreCell[1]) : '';
-    const played = /data-played="1"/.test(attributes);
-    const liveEntry = live.get(id);
-
-    let status = liveEntry?.status || '';
-    if (!status) {
-      if (!played) status = 'Не начался';
-      else if (score && score !== '– : –') status = 'Завершён';
-      else status = 'Не начался';
-    }
-
-    matches.push({
-      id,
-      url: `https://www.championat.com${href[1]}`,
-      home: teams[0] ?? '',
-      away: teams[1] ?? '',
-      time: timeText ?? '',
-      date: dateText ?? '',
-      startsAt: moscowTimestamp(dateText, timeText),
-      score: liveEntry?.score && liveEntry.score.replace(/\s+/g, ' ') || score,
-      status,
-      live: /период|тайм|таймаут|буллит|овертайм|перерыв/i.test(status),
-      played,
-    });
-  }
-
-  matches.sort((a, b) => (a.startsAt ?? '').localeCompare(b.startsAt ?? ''));
-  return matches;
-}
-
-/** Fetches the KHL match list (schedule plus live table). */
-export async function fetchMatches() {
-  const html = await fetchText(KHL_SECTION_URL);
-  const matches = parseMatchList(html);
-  if (matches.length === 0) throw new Error('Список матчей КХЛ не удалось разобрать');
-  return matches;
 }
 
 /* ---------------------------------------------------------- liveresult --- */
 
 const LIVERESULT_BASE = 'https://www.liveresult.ru';
-const LIVERESULT_DAY_TTL_MS = 15000;
 
-/**
- * Города, которые liveresult дописывает к названиям команд. Championat.com
- * часть городов сокращает («Динамо Мн»), часть не пишет вовсе («Спартак»).
- */
-const CITY_WORDS = new Set([
-  'москва', 'минск', 'петербург', 'санкт', 'ярославль', 'омск', 'уфа', 'казань',
-  'челябинск', 'магнитогорск', 'новосибирск', 'хабаровск', 'владивосток',
-  'тольятти', 'сочи', 'череповец', 'екатеринбург', 'астана', 'подольск',
-  'новгород', 'нижний', 'нн', 'мг', 'мн', 'м',
-]);
+/** Идентификатор КХЛ в выдаче liveresult. */
+const KHL_TOURNAMENT_ID = '34014';
 
-const CITY_ALIASES = { м: 'москва', мн: 'минск', мг: 'магнитогорск', нн: 'новгород' };
+/** За сколько дней до и после сегодняшнего дня показывать матчи. */
+const WINDOW_BEFORE = 1;
+const WINDOW_AFTER = 1;
 
-/** Названия, которые источники пишут по-разному. */
-const TEAM_ALIASES = { 'хк сочи': 'сочи' };
+/** Страница матчей за прошедший день меняется редко, за сегодня — часто. */
+const DAY_TTL_TODAY_MS = 30000;
+const DAY_TTL_PAST_MS = 15 * 60 * 1000;
+const DAY_TTL_FUTURE_MS = 10 * 60 * 1000;
 
-/** Заголовки событий: часть приходит из выдачи, часть задаём сами. */
+/** Расширенная трансляция: живой матч — 20 с, завершённый — 10 мин. */
+const TEXT_TTL_MS = 20000;
+const TEXT_TTL_FINISHED_MS = 10 * 60 * 1000;
+
+/** Заголовки событий короткого списка: часть приходит из выдачи, часть задаём сами. */
 const LIVERESULT_TYPE_TITLES = {
   goal: 'Гол',
   '2mrem': 'Удаление на 2 минуты',
@@ -316,65 +188,124 @@ const LIVERESULT_TYPE_TITLES = {
   mpen: 'Не забитый буллит',
 };
 
-/** Разбирает название команды на «основу» и город. */
-function teamKey(name) {
-  const normalized = String(name || '')
-    .toLowerCase()
-    .replace(/ё/g, 'е')
-    .replace(/[^a-zа-я0-9]+/g, ' ')
-    .trim();
-  const words = (TEAM_ALIASES[normalized] || normalized).split(' ').filter(Boolean);
-  const base = [];
-  const cities = [];
-  for (const word of words) {
-    if (CITY_WORDS.has(word)) cities.push(CITY_ALIASES[word] || word);
-    else base.push(word);
+/** Кэш страниц матчей за день и страниц матчей с расширенной трансляцией. */
+const liveresultDays = new Map();
+const liveresultTexts = new Map();
+
+const pad2 = (value) => String(value).padStart(2, '0');
+
+/** Москва круглый год на UTC+3, поэтому достаточно сдвинуть время. */
+const MOSCOW_SHIFT_MS = 3 * 60 * 60 * 1000;
+
+/** Дата по московскому времени в формате `ГГГГ-ММ-ДД`. */
+function moscowDateIso(shiftMs = 0) {
+  return new Date(Date.now() + MOSCOW_SHIFT_MS + shiftMs).toISOString().slice(0, 10);
+}
+
+/** Даты, за которые показываем матчи: вчера, сегодня, завтра. */
+function windowDates() {
+  const dates = [];
+  for (let day = -WINDOW_BEFORE; day <= WINDOW_AFTER; day += 1) {
+    dates.push(moscowDateIso(day * 24 * 60 * 60 * 1000));
   }
+  return dates;
+}
+
+/** Время начала матча по московскому времени. */
+function moscowParts(dateline) {
+  const ms = Number(dateline) * 1000;
+  if (!Number.isFinite(ms)) return { date: '', time: '', iso: '' };
+  const shifted = new Date(ms + MOSCOW_SHIFT_MS);
+  const year = shifted.getUTCFullYear();
+  const month = pad2(shifted.getUTCMonth() + 1);
+  const day = pad2(shifted.getUTCDate());
+  const hour = pad2(shifted.getUTCHours());
+  const minute = pad2(shifted.getUTCMinutes());
   return {
-    first: base[0] || cities[0] || '',
-    // Однобуквенные куски — это сокращённые города («Локомотив Я»).
-    rest: base.slice(1).filter((word) => word.length > 1).join(' '),
-    city: cities.join(' '),
+    date: `${day}.${month}.${year}`,
+    time: `${hour}:${minute}`,
+    iso: `${year}-${month}-${day}T${hour}:${minute}:00+03:00`,
   };
 }
 
-/** Одна и та же команда у двух источников? */
-export function sameTeam(a, b) {
-  const left = teamKey(a);
-  const right = teamKey(b);
-  if (!left.first || left.first !== right.first) return false;
-  if (left.rest !== right.rest) return false;
-  // Город пишут не все источники: «Спартак» и «Спартак Москва» — одно и то же.
-  return !left.city || !right.city || left.city === right.city;
+/** Статус матча на понятном пользователю языке. */
+function liveresultStatus(entry) {
+  const code = String(entry.status || '');
+  if (code === 'ns') return 'Не начался';
+  if (code === 'pst') return 'Отложен';
+  if (code === 'aot') return 'Окончен в овертайме';
+  if (code === 'apen') return 'Окончен по буллитам';
+  if (entry.is_finished || code === 'ft') return 'Окончен';
+  // Идущий матч: «Первый период», «Перерыв», «Овертайм»…
+  return plainText(entry.status_title || '') || 'Идёт';
 }
 
-/** Снимает экранирование HTML-атрибута и разбирает JSON с матчами. */
-function parseDataLive(html) {
+/** Запись списка матчей в формате, который ждут клиенты. */
+function liveresultListItem(entry) {
+  const parts = moscowParts(entry.dateline);
+  const code = String(entry.status || '');
+  const finished = Boolean(entry.is_finished);
+  const started = finished || (code !== 'ns' && code !== 'pst');
+  const first = entry.score_team1;
+  const second = entry.score_team2;
+  const hasScore = started
+    && [first, second].every((value) => value !== undefined && value !== null && value !== '');
+  return {
+    id: String(entry.matchid),
+    url: `${LIVERESULT_BASE}${entry.link || entry.txt_link || ''}`,
+    home: plainText(entry.team1_name),
+    away: plainText(entry.team2_name),
+    time: parts.time,
+    date: parts.date,
+    startsAt: parts.iso,
+    // До начала матча счёт не показываем, даже если в выдаче стоят нули.
+    score: hasScore ? `${first} : ${second}` : started ? '0 : 0' : '',
+    status: liveresultStatus(entry),
+    live: started && !finished,
+    played: started,
+  };
+}
+
+/** Выдача со страницы матчей: JSON в атрибуте `data-live`. */
+function parseLiveresultLive(html) {
   const found = /data-live="([^"]*)"/.exec(html);
-  if (!found) return null;
-  const raw = found[1]
-    .replace(/&quot;/g, '"')
-    .replace(/&#0?39;/g, "'")
-    .replace(/&apos;/g, "'")
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&amp;/g, '&');
+  if (!found) throw new Error('Страница матчей liveresult не содержит данных');
   try {
-    return JSON.parse(raw);
+    return JSON.parse(decodeEntities(found[1]));
   } catch {
-    return null;
+    throw new Error('Выдачу liveresult не удалось разобрать');
   }
 }
 
-/** Кэш страницы матчей за день: на дату страница запрашивается один раз. */
-const liveresultDays = new Map();
+/** Матчи КХЛ из выдачи за день. */
+function khlEntries(data) {
+  const entries = [];
+  for (const [key, group] of Object.entries((data && data.groups) || {})) {
+    if (!group || typeof group !== 'object') continue;
+    const byKey = String(key).split('_')[1] === KHL_TOURNAMENT_ID;
+    if (String(group.tournamentId ?? '') !== KHL_TOURNAMENT_ID && !byKey) continue;
+    for (const entry of Object.values(group.matches || {})) {
+      if (entry && entry.matchid && entry.team1_name && entry.team2_name) entries.push(entry);
+    }
+  }
+  return entries;
+}
 
+/** Сколько страница матчей за день остаётся актуальной. */
+function dayTtl(dateIso) {
+  const today = moscowDateIso();
+  if (dateIso < today) return DAY_TTL_PAST_MS;
+  if (dateIso > today) return DAY_TTL_FUTURE_MS;
+  return DAY_TTL_TODAY_MS;
+}
+
+/** Выдача матчей за день (с кэшем на время актуальности). */
 async function fetchLiveresultDay(dateIso) {
   const hit = liveresultDays.get(dateIso);
-  if (hit && Date.now() - hit.at < LIVERESULT_DAY_TTL_MS) return hit.data;
-  const html = await fetchText(`${LIVERESULT_BASE}/hockey/matches?date=${dateIso}`);
-  const data = parseDataLive(html);
+  if (hit && Date.now() - hit.at < dayTtl(dateIso)) return hit.data;
+  const data = parseLiveresultLive(
+    await fetchText(`${LIVERESULT_BASE}/hockey/matches?date=${dateIso}`),
+  );
   liveresultDays.set(dateIso, { at: Date.now(), data });
   if (liveresultDays.size > 8) {
     const oldest = liveresultDays.keys().next().value;
@@ -383,12 +314,34 @@ async function fetchLiveresultDay(dateIso) {
   return data;
 }
 
-/** Расширенная трансляция обновляется реже: живой матч — 20 с, завершённый — 10 мин. */
-const LIVERESULT_TEXT_TTL_MS = 20000;
-const LIVERESULT_TEXT_FINISHED_TTL_MS = 600000;
+/** Выдача за все дни окна; день, который не удалось загрузить, пропускается. */
+async function fetchWindowDays() {
+  return Promise.all(windowDates().map((date) => fetchLiveresultDay(date).catch(() => null)));
+}
 
-/** Кэш страниц матчей с расширенной трансляцией. */
-const liveresultTexts = new Map();
+/** Список матчей КХЛ: вчера, сегодня и завтра. */
+export async function fetchMatches() {
+  const entries = new Map();
+  for (const data of await fetchWindowDays()) {
+    if (!data) continue;
+    for (const entry of khlEntries(data)) entries.set(String(entry.matchid), entry);
+  }
+  const matches = [...entries.values()].map(liveresultListItem);
+  matches.sort((a, b) => (a.startsAt || '').localeCompare(b.startsAt || ''));
+  if (matches.length === 0) throw new Error('Список матчей КХЛ не удалось разобрать');
+  return matches;
+}
+
+/** Запись матча из выдачи за день. */
+async function findLiveresultEntry(matchId) {
+  for (const data of await fetchWindowDays()) {
+    if (!data) continue;
+    for (const entry of khlEntries(data)) {
+      if (String(entry.matchid) === matchId) return entry;
+    }
+  }
+  return null;
+}
 
 /** Время матча в сообщении: «54:29» либо прочерк, если комментатор его не указал. */
 function liveresultTime(raw) {
@@ -402,7 +355,7 @@ function liveresultTime(raw) {
  * короткий список событий (голы, удаления, замены вратаря).
  *
  * @param {string} html страница матча
- * @returns {object[]} строки в формате championat.com, новые сверху
+ * @returns {object[]} строки, новые сверху
  */
 function liveresultTextLines(html) {
   const pane = /<div class="tab-pane[^"]*" id="txt"/.exec(html);
@@ -445,16 +398,10 @@ function liveresultTextLines(html) {
   return lines;
 }
 
-/**
- * Загружает расширенную трансляцию матча (с кэшем на время обновления).
- *
- * @param {string} link ссылка на страницу матча
- * @param {boolean} finished матч уже завершён
- * @returns {Promise<object[]>}
- */
+/** Загружает расширенную трансляцию матча (с кэшем на время обновления). */
 async function fetchLiveresultText(link, finished) {
   const hit = liveresultTexts.get(link);
-  const ttl = finished ? LIVERESULT_TEXT_FINISHED_TTL_MS : LIVERESULT_TEXT_TTL_MS;
+  const ttl = finished ? TEXT_TTL_FINISHED_MS : TEXT_TTL_MS;
   if (hit && Date.now() - hit.at < ttl) return hit.lines;
   const lines = liveresultTextLines(await fetchText(`${LIVERESULT_BASE}${link}`));
   liveresultTexts.set(link, { at: Date.now(), lines });
@@ -466,7 +413,8 @@ async function fetchLiveresultText(link, finished) {
 }
 
 /**
- * Собирает строки трансляции из событий liveresult.
+ * Короткий список событий из выдачи: голы с передачами, удаления, буллиты,
+ * замены вратарей.
  *
  * @param {object} entry матч из выдачи liveresult
  * @param {Record<string, string>} names названия команд по номеру стороны
@@ -502,262 +450,45 @@ function liveresultLines(entry, names = {}) {
       lines.push({ minute, score: goal ? score : '', name: team, text, goal });
     }
   }
-  // Как и на championat.com: новые события сверху.
+  // Новые события сверху.
   return lines.reverse();
 }
 
-/**
- * Ход матча с liveresult.ru — запасной источник для матчей, которые
- * championat.com не комментирует. Сначала берётся расширенная трансляция
- * (репортаж комментатора), а если её нет — короткий список событий.
- *
- * @param {{home: string, away: string, startDate?: string}} match
- * @returns {Promise<{lines: object[], url: string, extended: boolean} | null>}
- */
-export async function fetchLiveresultBroadcast(match) {
-  const dateIso = String(match.startDate || '').slice(0, 10);
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateIso)) return null;
-  const data = await fetchLiveresultDay(dateIso);
-  const started = Date.parse(match.startDate || '');
-  for (const group of Object.values((data && data.groups) || {})) {
-    if (!group || typeof group !== 'object') continue;
-    for (const entry of Object.values(group.matches || {})) {
-      if (!entry || !entry.team1_name || !entry.team2_name) continue;
-      const direct = sameTeam(entry.team1_name, match.home) && sameTeam(entry.team2_name, match.away);
-      const swapped = sameTeam(entry.team1_name, match.away) && sameTeam(entry.team2_name, match.home);
-      if (!direct && !swapped) continue;
-      // Команды могли играть и накануне: сверяем время начала, если оно известно.
-      const at = Number(entry.dateline) * 1000;
-      if (Number.isFinite(started) && Number.isFinite(at) && Math.abs(at - started) > 12 * 3600 * 1000) {
-        continue;
-      }
-      const names = direct ? { 1: match.home, 2: match.away } : { 1: match.away, 2: match.home };
-      const link = entry.txt_link || entry.link || '';
-      const url = link ? `${LIVERESULT_BASE}${link}` : LIVERESULT_BASE;
-      // Расширенная трансляция есть только у матчей с txt_link. До начала матча
-      // страницу не запрашиваем: сообщений там всё равно нет.
-      const hasEvents = (entry.events || []).some((period) => ((period && period.events) || []).length > 0);
-      const begun = Number(entry.dateline) * 1000 <= Date.now();
-      if (entry.txt_link && (hasEvents || begun)) {
-        const text = await fetchLiveresultText(link, Boolean(entry.is_finished)).catch(() => []);
-        if (text.length) return { lines: text, url, extended: true };
-      }
-      const lines = liveresultLines(entry, names);
-      if (!lines.length) return null;
-      return { lines, url, extended: false };
-    }
+/** Матч: команды, счёт, статус и текстовая трансляция. */
+export async function fetchMatch(matchId) {
+  const id = String(matchId);
+  const entry = await findLiveresultEntry(id);
+  if (!entry) throw new Error('Матч не найден в списке КХЛ на liveresult.ru');
+
+  const item = liveresultListItem(entry);
+  const link = entry.txt_link || entry.link || '';
+  const url = link ? `${LIVERESULT_BASE}${link}` : LIVERESULT_BASE;
+
+  // Расширенная трансляция есть только у матчей с txt_link. До начала матча
+  // страницу не запрашиваем: сообщений там всё равно нет.
+  const hasEvents = (entry.events || []).some((period) => ((period && period.events) || []).length > 0);
+  const begun = Number(entry.dateline) * 1000 <= Date.now();
+  let lines = [];
+  let extended = false;
+  if (entry.txt_link && (hasEvents || begun)) {
+    lines = await fetchLiveresultText(link, Boolean(entry.is_finished)).catch(() => []);
+    extended = lines.length > 0;
   }
-  return null;
-}
-
-/* ------------------------------------------------------------- broadcast --- */
-
-/** Parses a match page rendered with `?text-all`. */
-export function parseMatchPage(html) {
-  const teams = allInnerByClass(html, 'match-info__team-name').map((inner) => plainText(inner));
-  const status = plainText(innerByClass(html, 'match-info__status'));
-  const score = plainText(innerByClass(html, 'match-info__score-total'));
-  // Дата начала матча нужна запасному источнику трансляции (liveresult.ru).
-  const startDate = (/"startDate":"([^"]+)"/.exec(html) || [])[1] || '';
-
-  // The broadcast tab body is filled server-side when the page is requested with ?text-all.
-  let scope = '';
-  for (const element of elements(html, 'div')) {
-    if (element.dataType === 'text-all' && element.tokens.includes('js-tournament-tab-content')) {
-      scope = innerOf(html, element.contentStart, 'div');
-      break;
-    }
-  }
-
-  const broadcast = [];
-  const rows = scope.split(/<div class="match__live-row/).slice(1);
-  for (const row of rows) {
-    const text = plainText(innerByClass(row, 'match__live-text'));
-    if (!text) continue;
-    const minute = plainText(innerByClass(row, 'match__live-time'));
-    const scoreCell = plainText(innerByClass(row, 'match__live-score'));
-    const name = plainText(innerByClass(row, 'match__live-name'));
-    broadcast.push({
-      minute,
-      score: scoreCell,
-      name,
-      text,
-      goal: /^ГОЛ!/i.test(text),
-    });
-  }
-  // Страница отдаёт события от новых к старым — так они и показываются:
-  // самое свежее событие всегда сверху.
-
-  let preview = '';
-  if (broadcast.length === 0) {
-    preview = allInnerByClass(html, 'match-text')
-      .flatMap((inner) => [...inner.matchAll(/<p>([\s\S]*?)<\/p>/g)])
-      .map((m) => plainText(m[1]))
-      .filter(Boolean)
-      .join(' ');
-  }
+  if (!lines.length) lines = liveresultLines(entry, { 1: item.home, 2: item.away });
 
   return {
-    home: teams[0] ?? '',
-    away: teams[1] ?? '',
-    status,
-    score: score.replace(/\s+/g, ' ').trim(),
-    broadcast,
-    preview,
-    startDate,
+    id,
+    url,
+    home: item.home,
+    away: item.away,
+    status: item.status,
+    score: item.score,
+    live: item.live,
+    broadcast: lines,
+    preview: '',
+    startDate: item.startsAt || '',
+    broadcastSource: 'liveresult.ru',
+    broadcastUrl: url,
+    broadcastExtended: extended,
   };
-}
-
-/** Fetches the text broadcast of one match. */
-export async function fetchMatch(matchId, tournamentId = KHL_TOURNAMENT_ID) {
-  const url = `https://www.championat.com/hockey/_superleague/tournament/${tournamentId}/match/${matchId}/?text-all`;
-  const html = await fetchText(url);
-  const parsed = parseMatchPage(html);
-  const match = {
-    id: matchId,
-    url: `https://www.championat.com/hockey/_superleague/tournament/${tournamentId}/match/${matchId}/`,
-    ...parsed,
-  };
-  // Championat.com ведёт текстовую трансляцию не для всех матчей: если кроме
-  // анонса ничего нет, берём ход матча с liveresult.ru — расширенный репортаж,
-  // а при его отсутствии короткий список событий.
-  if (match.broadcast.length <= 1) {
-    const fallback = await fetchLiveresultBroadcast(match).catch(() => null);
-    if (fallback) {
-      match.broadcast = fallback.lines;
-      match.preview = '';
-      match.broadcastSource = 'liveresult.ru';
-      match.broadcastUrl = fallback.url;
-      match.broadcastExtended = Boolean(fallback.extended);
-    }
-  }
-  return match;
-}
-
-/**
- * Обогащает список свежими статусами и счётом со страниц самих матчей.
- *
- * Таблица матчей championat.com отдаёт замороженные данные: идущий матч
- * может ещё числиться «Не начался», а счёт отставать на несколько голов.
- * Поэтому для идущих и стартующих матчей запрашиваем их страницы напрямую.
- *
- * @param {Array} matches список матчей
- * @param {number} limit сколько матчей уточнять за раз
- * @returns {Promise<Array>} тот же список с обновлёнными статусом и счётом
- */
-export async function enrichLiveMatches(matches, limit = 5) {
-  const now = Date.now();
-  const candidates = matches
-    .filter((match) => {
-      if (match.live) return true;
-      if (!match.startsAt) return false;
-      const diff = new Date(match.startsAt).getTime() - now;
-      // Матчи, которые начались недавно или начнутся в ближайшие два часа.
-      return diff > -4 * 60 * 60 * 1000 && diff < 2 * 60 * 60 * 1000;
-    })
-    .sort((a, b) => {
-      if (a.live !== b.live) return a.live ? -1 : 1;
-      return (a.startsAt ?? '').localeCompare(b.startsAt ?? '');
-    })
-    .slice(0, limit);
-
-  await Promise.all(
-    candidates.map(async (match) => {
-      try {
-        const detail = await fetchMatchSummary(match.id);
-        if (detail.status) match.status = detail.status;
-        if (detail.score) match.score = detail.score;
-        match.live = /период|тайм|таймаут|буллит|овертайм|перерыв/i.test(detail.status || '');
-        if (match.live && !match.score) match.score = '0 : 0';
-      } catch {
-        /* не удалось уточнить — оставляем данные из таблицы */
-      }
-    }),
-  );
-
-  return matches;
-}
-
-/**
- * Быстрое извлечение статуса и счёта со страницы матча.
- *
- * Полный разбор страницы ради двух значений слишком дорог: страница весит
- * около 570 КБ. Здесь обходятся два точечных регулярных выражения.
- *
- * @param {string} matchId идентификатор матча
- */
-export async function fetchMatchSummary(matchId) {
-  const url = `https://www.championat.com/hockey/_superleague/tournament/${KHL_TOURNAMENT_ID}/match/${matchId}/?text-all`;
-  const html = await fetchText(url);
-  const status = /class="[^"]*match-info__status[^"]*"[^>]*>([\s\S]*?)<\//.exec(html);
-  const score = /class="[^"]*match-info__score-total[^"]*"[^>]*>([\s\S]*?)<\//.exec(html);
-  return {
-    status: status ? plainText(status[1]) : '',
-    score: score ? plainText(score[1]).replace(/\s+/g, ' ').trim() : '',
-  };
-}
-
-/* -------------------------------------------------------------- comments --- */
-
-/** Fetches the match comments thread from the Rambler Comments widget API. */
-export async function fetchComments(matchId) {
-  const payload = JSON.stringify({
-    appId: COMMENTS_APP_ID,
-    xid: `match_${matchId}`,
-    comments_sorting: 'most_popular',
-  });
-  const text = await fetchText(COMMENTS_URL, {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      accept: 'application/json',
-    },
-    body: payload,
-  });
-
-  let parsed;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    throw new Error('Ответ сервиса комментариев не удалось разобрать');
-  }
-  if (!parsed || typeof parsed !== 'object') throw new Error('Некорректный ответ сервиса комментариев');
-  if (parsed.status && parsed.status !== 200) {
-    throw new Error(parsed.message || 'Сервис комментариев вернул ошибку');
-  }
-  const raw = Array.isArray(parsed.result) ? parsed.result : [];
-  return buildCommentTree(raw);
-}
-
-/** Turns the flat comment list into a threaded tree. */
-export function buildCommentTree(raw) {
-  const byId = new Map();
-  for (const item of raw) {
-    if (!item || typeof item.id !== 'number') continue;
-    byId.set(item.id, {
-      id: item.id,
-      text: plainText(item.text || item.html || ''),
-      author: plainText(item.displayName || item.username || 'Аноним'),
-      createdAt: item.createdAt ?? null,
-      parentId: item.parentId ?? null,
-      level: Number.isFinite(item.level) ? item.level : 0,
-      verified: Boolean(item.isVerified),
-      children: [],
-    });
-  }
-
-  const roots = [];
-  for (const comment of byId.values()) {
-    const parent = comment.parentId ? byId.get(comment.parentId) : undefined;
-    if (parent) parent.children.push(comment);
-    else roots.push(comment);
-  }
-
-  const byTime = (a, b) => new Date(b.createdAt ?? 0) - new Date(a.createdAt ?? 0);
-  const sortTree = (list) => {
-    list.sort(byTime);
-    for (const item of list) sortTree(item.children);
-  };
-  sortTree(roots);
-  return { roots, total: byId.size };
 }
