@@ -457,7 +457,11 @@ function liveresultLines(entry, names = {}) {
 /* --------------------------------------------------------------- новости --- */
 
 // limit=200 — максимум, который отдаёт лента: около трёх суток новостей за один запрос.
-const NEWS_URL = 'https://www.championat.com/rss/news/hockey/?limit=200';
+// Если большой вариант не ответил, берём короткую ленту без параметров.
+const NEWS_URLS = [
+  'https://www.championat.com/rss/news/hockey/?limit=200',
+  'https://www.championat.com/rss/news/hockey/',
+];
 const NEWS_TTL_MS = 10 * 60 * 1000;
 const NEWS_RETRY_MS = 60 * 1000;
 const NEWS_LIMIT = 3;
@@ -580,17 +584,19 @@ async function loadNewsItems() {
   const now = Date.now();
   if (newsCache.items.length && now - newsCache.at < NEWS_TTL_MS) return newsCache.items;
   if (now - newsFailedAt < NEWS_RETRY_MS) return newsCache.items;
-  try {
-    const items = parseNewsItems(await fetchText(NEWS_URL));
-    if (items.length) {
-      newsCache = { at: now, items };
-      newsFailedAt = 0;
-    } else {
-      newsFailedAt = now;
+  for (const url of NEWS_URLS) {
+    try {
+      const items = parseNewsItems(await fetchText(url));
+      if (items.length) {
+        newsCache = { at: now, items };
+        newsFailedAt = 0;
+        return newsCache.items;
+      }
+    } catch {
+      // Пробуем следующий адрес.
     }
-  } catch {
-    newsFailedAt = now;
   }
+  newsFailedAt = now;
   return newsCache.items;
 }
 

@@ -73,7 +73,9 @@ async function main() {
         broadcastUrl: detail.broadcastUrl,
         broadcastExtended: detail.broadcastExtended,
       };
-      console.log(`  ${match.id} ${detail.home} — ${detail.away}: событий ${detail.broadcast.length}`);
+      console.log(
+        `  ${match.id} ${detail.home} — ${detail.away}: событий ${detail.broadcast.length}, новостей ${(detail.news || []).length}`,
+      );
     } catch (error) {
       console.warn(`  ${match.id}: не удалось собрать данные — ${error.message}`);
     }
