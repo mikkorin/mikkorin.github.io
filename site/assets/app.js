@@ -1,5 +1,5 @@
 /**
- * Клиент статической версии «Хоккей на Чемпионате».
+ * Клиент статической версии «Текстовые трансляции КХЛ».
  *
  * Данные — список матчей КХЛ, счёт, статусы и текстовые трансляции с
  * liveresult.ru. Браузер сам не может ходить на liveresult.ru: страницы не
@@ -104,7 +104,11 @@
 
   /** Подпись со временем обновления; помечает режим снимка и паузу сервера. */
   function metaText() {
-    var stamp = clockTime(new Date(state.generatedAt || state.updatedAt || Date.now()));
+    // В режиме снимка показываем время снимка, в живом — время последнего ответа API.
+    var source = state.snapshotMode
+      ? state.generatedAt || state.updatedAt
+      : state.updatedAt || state.generatedAt;
+    var stamp = clockTime(new Date(source || Date.now()));
     var suffix = state.snapshotMode ? ' · снимок' : '';
     if (state.cooldownUntil > Date.now()) {
       suffix += ' · пауза ' + clockTime(new Date(state.cooldownUntil));
@@ -501,18 +505,22 @@
    * Один запрос на всё: список матчей и трансляция выбранного матча.
    * Серверы, где такого маршрута нет, отвечают 404 — тогда клиент
    * возвращается к двум отдельным запросам.
+   *
+   * skipReuse — не брать ответ из клиентского кэша и не присоединяться к
+   * запросу в полёте. Нужен первому автообновлению сразу после загрузки
+   * страницы: иначе запроса не будет и обновление окажется пустым.
    */
-  function loadFeed(force) {
+  function loadFeed(force, skipReuse) {
     if (!state.feedSupported) return Promise.resolve(false);
     // Таймеры списка и трансляции срабатывают почти одновременно:
     // второму отдаём свежий ответ первого, чтобы не жечь вызовы функции.
     var cached = state.feedCache;
-    if (!force && cached && cached.id === state.matchId && Date.now() - cached.at < FEED_REUSE_MS) {
+    if (!force && !skipReuse && cached && cached.id === state.matchId && Date.now() - cached.at < FEED_REUSE_MS) {
       applyFeed(cached.payload);
       return Promise.resolve(true);
     }
     // Первый запрос ещё в полёте — второй ждёт тот же самый ответ.
-    if (!force && state.feedPending && state.feedPending.id === state.matchId) {
+    if (!force && !skipReuse && state.feedPending && state.feedPending.id === state.matchId) {
       return state.feedPending.promise.then(
         function () {
           return true;
@@ -548,9 +556,9 @@
   }
 
   /** Полное обновление: список матчей и трансляция. */
-  function refreshAll(force) {
+  function refreshAll(force, skipReuse) {
     // Сначала пробуем один общий запрос — он дешевле двух отдельных.
-    return loadFeed(force).then(function (usedFeed) {
+    return loadFeed(force, skipReuse).then(function (usedFeed) {
       if (usedFeed) {
         renderMatchOptions();
         renderBroadcast();
@@ -576,6 +584,7 @@
       if (usedFeed) {
         renderMatchOptions();
         renderBroadcast();
+        el.globalMeta.textContent = metaText();
         return;
       }
       return loadMatches(force)
@@ -587,6 +596,7 @@
           // Подписи перерисовываем после детализации: счёт и статус подтягиваются из неё.
           renderMatchOptions();
           renderBroadcast();
+          el.globalMeta.textContent = metaText();
         });
     });
   }
@@ -702,6 +712,11 @@
       scheduleAuto('broadcast', function () {
         refreshBroadcast(false);
       });
+      // Первое автообновление — сразу после загрузки страницы, не дожидаясь таймера.
+      // Скрытую вкладку и паузу сервера не трогаем: там запрос всё равно лишний.
+      if (!document.hidden && state.cooldownUntil <= Date.now()) {
+        refreshAll(false, true).catch(function () {});
+      }
       // Страницу открыли в паузе сервера (например, F5 несколько раз подряд):
       // ждём конца паузы и догружаем данные, чтобы не показывать пустоту.
       if (!state.matches.length && state.cooldownUntil > Date.now()) {
