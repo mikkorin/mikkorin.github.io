@@ -67,6 +67,7 @@ async function main() {
         live: detail.live,
         broadcast: detail.broadcast,
         preview: detail.preview,
+        news: detail.news || [],
         startDate: detail.startDate,
         broadcastSource: detail.broadcastSource,
         broadcastUrl: detail.broadcastUrl,

@@ -270,6 +270,40 @@
     el.matchSelect.value = resolved;
   }
 
+  /** Время публикации новости в московской зоне. */
+  function newsTime(value) {
+    var date = new Date(value);
+    if (Number.isNaN(date.getTime())) return '';
+    try {
+      return new Intl.DateTimeFormat('ru-RU', {
+        day: '2-digit',
+        month: 'short',
+        hour: '2-digit',
+        minute: '2-digit',
+        timeZone: MOSCOW,
+      }).format(date);
+    } catch (error) {
+      return date.toLocaleString('ru-RU');
+    }
+  }
+
+  /** Блок «Новости команд» внизу окна трансляции: заголовок и содержание, без ссылок. */
+  function renderNews(items) {
+    var box = create('div', 'news');
+    box.appendChild(create('h3', 'news-title', 'Новости команд'));
+    var list = create('ul', 'news-list');
+    items.forEach(function (item) {
+      var row = create('li', 'news-item');
+      row.appendChild(create('p', 'news-headline', item.title));
+      if (item.content) row.appendChild(create('p', 'news-text', item.content));
+      var stamp = newsTime(item.publishedAt);
+      row.appendChild(create('span', 'news-meta', 'Чемпионат' + (stamp ? ' · ' + stamp : '')));
+      list.appendChild(row);
+    });
+    box.appendChild(list);
+    return box;
+  }
+
   /* ----------------------------------------------------------- rendering --- */
 
   function renderBroadcast() {
@@ -318,6 +352,10 @@
         });
       }
     }
+
+    // Новости команд — внизу окна трансляции и только до начала матча.
+    var newsItems = (detail && detail.news) || [];
+    if (newsItems.length && !isLive(match) && !match.played) body.appendChild(renderNews(newsItems));
 
     var status = (detail && detail.status) || statusOf(match);
     var liveNow = isLive(match) || Boolean(detail && detail.live);

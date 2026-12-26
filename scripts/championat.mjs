@@ -454,6 +454,178 @@ function liveresultLines(entry, names = {}) {
   return lines.reverse();
 }
 
+/* --------------------------------------------------------------- новости --- */
+
+// limit=200 — максимум, который отдаёт лента: около трёх суток новостей за один запрос.
+const NEWS_URL = 'https://www.championat.com/rss/news/hockey/?limit=200';
+const NEWS_TTL_MS = 10 * 60 * 1000;
+const NEWS_RETRY_MS = 60 * 1000;
+const NEWS_LIMIT = 3;
+const NEWS_MAX_CONTENT = 400;
+// Материалы о самой трансляции и о матче, а не о командах.
+const NEWS_SKIP_TITLE = /(онлайн-трансляц|трансляци|где смотреть|во сколько|начало матча|прямой эфир|расписание|прогноз|составы? на матч|обзор матча|итоги матча)/;
+
+// Команды liveresult → тег «Чемпионата» и слова для поиска в заголовке новости.
+const NEWS_TEAMS = {
+  'Авангард': { tag: 'ХК Авангард', tokens: ['Авангард'] },
+  'Автомобилист': { tag: 'ХК Автомобилист', tokens: ['Автомобилист'] },
+  'Адмирал': { tag: 'ХК Адмирал', tokens: ['Адмирал'] },
+  'Ак Барс': { tag: 'ХК Ак Барс', tokens: ['Ак Барс'] },
+  'Амур Хабаровск': { tag: 'ХК Амур', tokens: ['Амур'] },
+  'Барыс': { tag: 'ХК Барыс', tokens: ['Барыс'] },
+  'Витязь': { tag: 'ХК Витязь', tokens: ['Витязь'] },
+  'Динамо Минск': { tag: 'ХК Динамо Минск', tokens: ['Динамо Минск', 'Динамо Мн'], loose: ['Динамо'] },
+  'Динамо Москва': { tag: 'ХК Динамо Москва', tokens: ['Динамо Москва', 'Динамо М'], loose: ['Динамо'] },
+  'Куньлунь Ред Стар': { tag: 'ХК Куньлунь Ред Стар', tokens: ['Куньлунь'] },
+  'Лада': { tag: 'ХК Лада', tokens: ['Лада'] },
+  'Локомотив Я': { tag: 'ХК Локомотив', tokens: ['Локомотив'] },
+  'Металлург Мг': { tag: 'ХК Металлург', tokens: ['Металлург'] },
+  'Нефтехимик': { tag: 'ХК Нефтехимик', tokens: ['Нефтехимик'] },
+  'Салават Юлаев': { tag: 'ХК Салават Юлаев', tokens: ['Салават Юлаев'] },
+  'Северсталь': { tag: 'ХК Северсталь', tokens: ['Северсталь'] },
+  'Сибирь': { tag: 'ХК Сибирь', tokens: ['Сибирь'] },
+  'СКА': { tag: 'ХК СКА', tokens: ['СКА'] },
+  'Спартак Москва': { tag: 'ХК Спартак', tokens: ['Спартак'] },
+  'Торпедо НН': { tag: 'ХК Торпедо', tokens: ['Торпедо'] },
+  'Трактор': { tag: 'ХК Трактор', tokens: ['Трактор'] },
+  'ХК Сочи': { tag: 'ХК Сочи', tokens: ['Сочи'] },
+  'ЦСКА Москва': { tag: 'ХК ЦСКА', tokens: ['ЦСКА'] },
+  'Шанхайские Драконы': { tag: 'ХК Шанхайские Драконы', tokens: ['Шанхайские Драконы'] },
+};
+
+let newsCache = { at: 0, items: [] };
+let newsFailedAt = 0;
+
+function newsNorm(value) {
+  return String(value ?? '')
+    .toLowerCase()
+    .replace(/ё/g, 'е')
+    .replace(/\s+/g, ' ');
+}
+
+/** Ищет слово целиком, чтобы «СКА» не находилось внутри «ЦСКА». */
+function newsHasToken(haystack, token) {
+  if (!token) return false;
+  const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(^|[^а-яa-z])(${escaped})([^а-яa-z]|$)`, 'i').test(haystack);
+}
+
+function newsField(block, tag) {
+  const match = new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)</${tag}>`, 'i').exec(block);
+  if (!match) return '';
+  return plainText(match[1].replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1'));
+}
+
+function parseNewsItems(xml) {
+  const items = [];
+  const itemRe = /<item\s*>([\s\S]*?)<\/item>/gi;
+  let itemMatch;
+  while ((itemMatch = itemRe.exec(String(xml ?? '')))) {
+    const block = itemMatch[1];
+    const title = newsField(block, 'title');
+    const url = newsField(block, 'link');
+    if (!title || !url) continue;
+    const tags = [];
+    const tagRe = /<category[^>]*domain="tags"[^>]*>([\s\S]*?)<\/category>/gi;
+    let tagMatch;
+    while ((tagMatch = tagRe.exec(block))) tags.push(plainText(tagMatch[1]));
+    const stamp = Date.parse(newsField(block, 'pubDate'));
+    items.push({
+      title,
+      url,
+      tags,
+      content: newsField(block, 'description'),
+      publishedAt: Number.isFinite(stamp) ? new Date(stamp).toISOString() : '',
+      stamp: Number.isFinite(stamp) ? stamp : 0,
+    });
+  }
+  items.sort((first, second) => second.stamp - first.stamp);
+  return items;
+}
+
+function newsTeamKeys(name) {
+  const clean = String(name ?? '').trim();
+  return NEWS_TEAMS[clean] || { tag: '', tokens: clean ? [clean] : [] };
+}
+
+/** Команда названа в заголовке новости. */
+function newsTitleMentions(title, keys) {
+  return keys.tokens.some((token) => newsHasToken(title, newsNorm(token)));
+}
+
+/**
+ * 1 — команда названа в заголовке новости, 0 — не показываем.
+ * Одних тегов мало: материал может быть помечен командой вскользь.
+ * «Динамо» без города уточняем по тегу — иначе московское и минское не различить.
+ */
+function newsItemRank(item, keys) {
+  const title = newsNorm(item.title);
+  if (newsTitleMentions(title, keys)) return 1;
+  if (keys.tag && keys.loose && item.tags.includes(keys.tag) && newsTitleMentions(title, { tokens: keys.loose })) return 1;
+  return 0;
+}
+
+/**
+ * Новость о команде: не о трансляции и не о самом матче, с содержанием и не слишком длинная.
+ */
+function newsIsUsable(item, homeKeys, awayKeys) {
+  const title = newsNorm(item.title);
+  if (NEWS_SKIP_TITLE.test(title)) return false;
+  if (newsTitleMentions(title, homeKeys) && newsTitleMentions(title, awayKeys)) return false;
+  if (!item.content) return false;
+  return item.content.length <= NEWS_MAX_CONTENT;
+}
+
+async function loadNewsItems() {
+  const now = Date.now();
+  if (newsCache.items.length && now - newsCache.at < NEWS_TTL_MS) return newsCache.items;
+  if (now - newsFailedAt < NEWS_RETRY_MS) return newsCache.items;
+  try {
+    const items = parseNewsItems(await fetchText(NEWS_URL));
+    if (items.length) {
+      newsCache = { at: now, items };
+      newsFailedAt = 0;
+    } else {
+      newsFailedAt = now;
+    }
+  } catch {
+    newsFailedAt = now;
+  }
+  return newsCache.items;
+}
+
+/** Две-три последние новости о командах матча: по одной на команду, затем остальные. */
+async function fetchTeamNews(home, away) {
+  const items = await loadNewsItems();
+  if (!items.length) return [];
+  const homeKeys = newsTeamKeys(home);
+  const awayKeys = newsTeamKeys(away);
+  const collect = (keys) => items
+    .map((item) => ({ item, rank: newsItemRank(item, keys) }))
+    .filter((entry) => entry.rank > 0 && newsIsUsable(entry.item, homeKeys, awayKeys))
+    .sort((first, second) => second.rank - first.rank || second.item.stamp - first.item.stamp)
+    .map((entry) => entry.item);
+  const homeItems = collect(homeKeys);
+  const awayItems = collect(awayKeys);
+  const picked = [];
+  const seen = new Set();
+  const push = (item) => {
+    if (!item || seen.has(item.url) || picked.length >= NEWS_LIMIT) return;
+    seen.add(item.url);
+    picked.push(item);
+  };
+  push(homeItems[0]);
+  push(awayItems[0]);
+  homeItems.concat(awayItems).forEach(push);
+  return picked.map((item) => ({
+    title: item.title,
+    content: item.content,
+    url: item.url,
+    publishedAt: item.publishedAt,
+    source: 'championat.com',
+  }));
+}
+
 /** Матч: команды, счёт, статус и текстовая трансляция. */
 export async function fetchMatch(matchId) {
   const id = String(matchId);
@@ -476,6 +648,9 @@ export async function fetchMatch(matchId) {
   }
   if (!lines.length) lines = liveresultLines(entry, { 1: item.home, 2: item.away });
 
+  // Новости нужны только до начала матча: дальше их вытесняет трансляция.
+  const news = String(entry.status || '') === 'ns' ? await fetchTeamNews(item.home, item.away) : [];
+
   return {
     id,
     url,
@@ -486,6 +661,7 @@ export async function fetchMatch(matchId) {
     live: item.live,
     broadcast: lines,
     preview: '',
+    news,
     startDate: item.startsAt || '',
     broadcastSource: 'liveresult.ru',
     broadcastUrl: url,
